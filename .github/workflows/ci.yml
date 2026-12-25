@@ -103,75 +103,43 @@ jobs:
       - name: Launch smoke test
         run: ./scripts/smoke-test.sh dist/gbar-*.dmg
 
-  # Temporary: finds out since when the Release build crashes on macOS 26, and whether Settings and
-  # the popover open there. Removed again once that's settled.
-  crash-compare:
+  # Temporary: does the first launch after an install crash on macOS 26? The crash leaves settings
+  # behind that hide it from the second launch on, so every launch here starts from nothing.
+  # Removed again once that's settled.
+  first-launch:
     runs-on: macos-26
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        ref: [v0.6.0, cc49125, a6758a3, open-windows]
+        app: [released-v0.6.0, this-branch]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          fetch-depth: 0
       - uses: jdx/mise-action@e6a8b3978addb5a52f2b4cd9d91eafa7f0ab959d # v4.2.0
         with:
           install_args: tuist
       - run: brew install just
-      - name: Check out the old version
-        if: matrix.ref != 'open-windows'
+      - if: matrix.app == 'this-branch'
+        run: just dmg
+      - if: matrix.app == 'released-v0.6.0'
         env:
-          REF: ${{ matrix.ref }}
-        run: |
-          cp scripts/smoke-test.sh "$RUNNER_TEMP/smoke-test.sh"
-          git checkout -q "$REF"
-          mise install tuist
-      - name: Make this version open its windows by itself
-        if: matrix.ref == 'open-windows'
-        run: |
-          python3 - <<'PY'
-          p = "gbar/Sources/App.swift"
-          s = open(p).read()
-          a = "            .background(WindowHider())\n"
-          assert s.count(a) == 1
-          s = s.replace(a, a + """            .task {
-                          try? await Task.sleep(for: .seconds(2))
-                          NotificationCenter.default.post(name: .gbarOpenSettings, object: nil)
-                          try? await Task.sleep(for: .seconds(7))
-                          for window in NSApp.windows {
-                              NSLog("WINDOW %@ visible=%d %@", window.title, window.isVisible ? 1 : 0, NSStringFromRect(window.frame))
-                          }
-                      }
-          """)
-          open(p, "w").write(s)
-          p = "gbar/Sources/StatusItemController.swift"
-          s = open(p).read()
-          a = "        statusItem = item\n"
-          assert s.count(a) == 1
-          s = s.replace(a, a + "        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in self?.togglePopover() }\n")
-          open(p, "w").write(s)
-          PY
-      - run: just dmg
-      - name: Launch it three times
-        if: matrix.ref != 'open-windows'
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download v0.6.0 --pattern gbar-0.6.0.dmg --dir dist
+      - name: Launch it five times, each time as if just installed
         run: |
           failures=0
-          for _ in 1 2 3; do
-            bash "$RUNNER_TEMP/smoke-test.sh" dist/gbar-*.dmg > out.txt 2>&1 || failures=$((failures + 1))
-            grep -E "smoke test passed|exited after|more Update Constraints" out.txt | head -3
+          for i in 1 2 3 4 5; do
+            defaults delete dev.lanfermann.gbar >/dev/null 2>&1 || true
+            rm -rf "$HOME/Library/Containers/dev.lanfermann.gbar" \
+              "$HOME/Library/Saved Application State/dev.lanfermann.gbar.savedState" 2>/dev/null || true
+            killall cfprefsd 2>/dev/null || true
+            sleep 1
+            ./scripts/smoke-test.sh dist/gbar-*.dmg > out.txt 2>&1 || failures=$((failures + 1))
+            echo "launch $i: $(grep -E "smoke test passed|exited after" out.txt | head -1)"
+            grep -m1 "more Update Constraints" out.txt | cut -c1-200 || true
           done
-          echo "RESULT: $failures of 3 launches crashed"
+          echo "RESULT: $failures of 5 first launches crashed"
           [[ "$failures" == 0 ]]
-      - name: Launch it and list its windows
-        if: matrix.ref == 'open-windows'
-        run: |
-          OS_ACTIVITY_DT_MODE=YES build/Build/Products/Release/gbar.app/Contents/MacOS/gbar > out.txt 2>&1 &
-          pid=$!
-          sleep 14
-          grep -E "WINDOW|Update Constraints|Exception" out.txt | cut -c1-300 || true
-          if kill -0 "$pid" 2>/dev/null; then echo "RESULT: alive"; kill "$pid"; else echo "RESULT: crashed"; exit 1; fi
 
   test:
     runs-on: macos-15
