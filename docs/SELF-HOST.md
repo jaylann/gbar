@@ -32,8 +32,9 @@ Enterprise instance and use its client ID.
 
 If you'd rather not register an OAuth App:
 
-1. Create a token at <https://github.com/settings/tokens> with the **`repo`** scope
-   (and **`notifications`** if you want the notifications features).
+1. Create a **classic** token at <https://github.com/settings/tokens> with the **`repo`**
+   scope (and **`notifications`** if you want the notifications features). Fine-grained
+   tokens can't read the inbox.
 2. In gbar: **Settings → Accounts**, pick **Access token**, and paste it.
 
 Tokens and OAuth credentials are stored in the **macOS Keychain**, never in plaintext

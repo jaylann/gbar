@@ -105,6 +105,65 @@ final class AppStoreLaunchAtLoginTests: XCTestCase {
         XCTAssertEqual(spy.openSettingsCalls, 1)
     }
 
+    // MARK: The reason next to the toggle
+
+    func testAFailedChangeSaysWhy() throws {
+        struct Refused: LocalizedError {
+            var errorDescription: String? {
+                "Operation not permitted"
+            }
+        }
+        for (wasOn, word) in [(false, " on"), (true, " off")] {
+            let store = try makeStore()
+            let spy = SpyLaunchAtLogin()
+            spy.isEnabled = wasOn
+            spy.errorToThrow = Refused()
+            store.launchAtLogin = spy
+            store.refreshLaunchAtLoginStatus()
+
+            store.setLaunchAtLogin(!wasOn)
+
+            let message = try XCTUnwrap(store.launchAtLoginError)
+            XCTAssertTrue(message.contains(word), message)
+            XCTAssertTrue(message.contains("Operation not permitted"), message)
+        }
+    }
+
+    func testABlockedLoginItemPointsAtSystemSettings() throws {
+        let store = try makeStore()
+        let spy = SpyLaunchAtLogin()
+        spy.errorToThrow = Boom()
+        spy.requiresApproval = true
+        store.launchAtLogin = spy
+
+        store.setLaunchAtLogin(true)
+
+        XCTAssertEqual(store.launchAtLoginError?.contains("Login Items"), true)
+    }
+
+    /// The reason goes once a later try works, or once the user has flipped it in System Settings.
+    func testTheReasonGoesOnceItWorked() throws {
+        let store = try makeStore()
+        let spy = SpyLaunchAtLogin()
+        spy.errorToThrow = Boom()
+        store.launchAtLogin = spy
+        store.setLaunchAtLogin(true)
+        XCTAssertNotNil(store.launchAtLoginError)
+
+        store.refreshLaunchAtLoginStatus()
+        XCTAssertNotNil(store.launchAtLoginError, "still off, so the reason still holds")
+
+        spy.isEnabled = true
+        store.refreshLaunchAtLoginStatus()
+        XCTAssertNil(store.launchAtLoginError)
+
+        store.setLaunchAtLogin(false)
+        XCTAssertNotNil(store.launchAtLoginError)
+        spy.errorToThrow = nil
+        store.setLaunchAtLogin(false)
+        XCTAssertNil(store.launchAtLoginError)
+    }
+
     func testRefreshMirrorsServiceStatus() throws {
         let store = try makeStore()
         let spy = SpyLaunchAtLogin()

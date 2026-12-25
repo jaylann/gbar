@@ -204,7 +204,7 @@ struct DesignGallery: View {
                             message: "No reviews need you right now."
                         )
                         LoadingView()
-                        ErrorStateView(kind: .rateLimited(resetsIn: "12m")) {}
+                        ErrorStateView(kind: .rateLimited) {}
                     }
                 }
             }
@@ -218,7 +218,7 @@ struct DesignGallery: View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             Text(title.uppercased())
                 .font(Theme.Typography.sectionLabel)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
                 .kerning(0.4)
             content()
         }

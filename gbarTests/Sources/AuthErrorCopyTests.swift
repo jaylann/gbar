@@ -108,6 +108,18 @@ final class AuthErrorCopyTests: XCTestCase {
         XCTAssertTrue(message.localizedCaseInsensitiveContains("connection"))
     }
 
+    func testSignInErrorsNameTheRealHost() throws {
+        let github = try XCTUnwrap(URL(string: "https://api.github.com"))
+        let enterprise = try XCTUnwrap(URL(string: "https://ghe.example.com/api/v3"))
+        XCTAssertEqual(AuthErrorCopy.hostName(github), "github.com")
+        XCTAssertEqual(AuthErrorCopy.hostName(enterprise), "ghe.example.com")
+
+        let offline = AuthErrorCopy.message(for: URLError(.notConnectedToInternet), at: enterprise)
+        XCTAssertTrue(offline.contains("ghe.example.com"), offline)
+        let denied = DeviceFlowClient.DeviceFlowError.accessDenied
+        XCTAssertEqual(AuthErrorCopy.message(for: denied, at: enterprise), AuthErrorCopy.message(for: denied))
+    }
+
     func testUnknownErrorFallsBackToGenericCopy() {
         struct Boom: Error {}
         let message = AuthErrorCopy.message(for: Boom())

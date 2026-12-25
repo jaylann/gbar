@@ -1,12 +1,12 @@
 import SwiftUI
 
 /// A recoverable error state. Categorized so the copy and the recovery action fit the
-/// failure — a rate-limit shows when it resets; an expired token routes to sign-in.
+/// failure — an expired token routes to sign-in, a rate limit is not a broken connection.
 struct ErrorStateView: View {
     enum Kind {
         case network
         case authExpired
-        case rateLimited(resetsIn: String)
+        case rateLimited
         case generic
 
         var symbol: String {
@@ -31,15 +31,15 @@ struct ErrorStateView: View {
             switch self {
             case .network: "Check your connection and try again."
             case .authExpired: "Sign in again to keep syncing."
-            case let .rateLimited(resetsIn): "GitHub's API limit is hit. Resets in \(resetsIn)."
+            case .rateLimited: "GitHub's API limit is hit. Try again later."
             case .generic: "The last refresh didn't complete."
             }
         }
     }
 
     let kind: Kind
-    /// Replaces `kind.message` when set — lets a caller show live copy (e.g. a device-flow user
-    /// code during an in-place reconnect) while keeping the kind's symbol and title.
+    /// Replaces `kind.message` when set — lets a caller show live copy (the reason a refresh failed,
+    /// when a rate limit ends, how a reconnect is going) under the kind's symbol and title.
     var messageOverride: String?
     var retryTitle = "Try again"
     var onRetry: (() -> Void)?
@@ -73,7 +73,7 @@ struct ErrorStateView: View {
     VStack(spacing: Theme.Spacing.md) {
         ErrorStateView(kind: .network) {}
         Divider()
-        ErrorStateView(kind: .rateLimited(resetsIn: "12m")) {}
+        ErrorStateView(kind: .rateLimited, messageOverride: AuthErrorCopy.rateLimitMessage(until: nil)) {}
     }
     .frame(width: 380)
     .padding(Theme.Spacing.sm)

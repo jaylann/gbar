@@ -6,6 +6,7 @@ import SwiftUI
 struct GeneralPane: View {
     @Bindable var store: AppStore
     @Environment(\.openURL) private var openURL
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let repoURL = URL(string: "https://github.com/jaylann/gbar")
 
@@ -26,6 +27,8 @@ struct GeneralPane: View {
             }
             .padding(.horizontal, Theme.Spacing.sm)
             .padding(.vertical, Theme.Spacing.md)
+            // On the whole column, so the sections below move along instead of jumping.
+            .animation(Motion.moving(reduceMotion, Motion.spring), value: store.launchAtLoginError)
         }
         .task {
             await store.refreshNotificationAuthStatus()
@@ -37,6 +40,7 @@ struct GeneralPane: View {
             Task { await store.refreshNotificationAuthStatus() }
             store.refreshLaunchAtLoginStatus()
         }
+        .onWindowClose { store.launchAtLoginError = nil }
     }
 
     // MARK: Startup
@@ -51,6 +55,10 @@ struct GeneralPane: View {
                 ) {
                     Toggle("Launch at login", isOn: launchAtLoginBinding)
                         .labelsHidden()
+                }
+                if let error = store.launchAtLoginError {
+                    ValidationHint(message: error, severity: .error)
+                        .transition(Motion.revealInGap(reduceMotion))
                 }
             }
             .toggleStyle(.switch)

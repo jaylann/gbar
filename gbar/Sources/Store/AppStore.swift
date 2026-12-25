@@ -125,6 +125,13 @@ final class AppStore {
     /// The account `reauthStatus` is about; `nil` while that is `.idle`. One reconnect runs at a
     /// time, however many accounts are expired.
     var reauthAccountID: Account.ID?
+    /// The reconnect a view started, so it can be cancelled.
+    @ObservationIgnored
+    var reconnectTask: Task<Void, Never>?
+    /// Where adding an account stands, and the task doing it (see `AppStore+AddAccount`).
+    var signInStatus: SignInStatus = .idle
+    @ObservationIgnored
+    var signInTask: Task<Void, Never>?
     /// True once at least one refresh has completed — lets the UI tell "first load"
     /// (show a skeleton) apart from "loaded and genuinely empty" (show caught-up).
     private(set) var hasLoaded = false
@@ -293,6 +300,8 @@ final class AppStore {
     /// `refreshLaunchAtLoginStatus()`, tracking changes made in System Settings. Inline default
     /// lets the test-only init skip it.
     var launchAtLoginEnabled = false
+    /// Why the toggle isn't where the user last put it, ready to show next to it.
+    var launchAtLoginError: String?
 
     /// Master switch for desktop notifications, plus per-category toggles. All default on;
     /// persisted like `apiBaseURL`. Inline defaults let the test-only init skip them.
@@ -662,6 +671,8 @@ extension AppStore {
     ) async throws {
         let api = makeAPI(apiBaseURL, token)
         let user = try await api.currentUser()
+        // Cancelled in just this moment: then the account must not turn up after all.
+        try Task.checkCancellation()
         var account = Account(login: user.login, avatarURL: user.avatarURL, kind: kind, apiBaseURL: apiBaseURL)
         account.oauthClientID = oauthClientID
         try storeToken(token, account.keychainKey)

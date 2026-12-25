@@ -9,7 +9,8 @@ import SwiftUI
 /// Which helper to use, with `reduceMotion` read from `\.accessibilityReduceMotion`:
 /// - color or opacity changes: `respecting`
 /// - anything that shifts layout (rows closing a gap, a pill sliding): `moving`
-/// - a view coming or going: `reveal`, or `transition` for a custom one
+/// - a view coming or going: `reveal`, `revealInGap` if others have to make room for it, or
+///   `transition` for a custom one
 /// - a fixed drift: `offset`
 /// - a changing number: `counting`
 enum Motion {
@@ -68,7 +69,8 @@ enum Motion {
     }
 
     /// The app's usual way for something to appear: a fade with a short drift in from `edge`
-    /// (banners, cards and hints from `.top`, inline controls from `.trailing`).
+    /// (cards and hints from `.top`, inline controls from `.trailing`, the menu's status strip from
+    /// `.bottom`, where it sits).
     static func reveal(_ reduceMotion: Bool, from edge: Edge = .top) -> AnyTransition {
         let drift = switch edge {
         case .top: CGSize(width: 0, height: -slideDistance)
@@ -77,6 +79,17 @@ enum Motion {
         case .trailing: CGSize(width: slideDistance, height: 0)
         }
         return transition(reduceMotion, .offset(drift).combined(with: .opacity))
+    }
+
+    /// `reveal` from the top for something that others have to make room for, like a card between two
+    /// buttons: it waits until they are nearly out of the way and is gone before they come back, so
+    /// they never slide through it. Room is made with `moving(…, spring)`.
+    static func revealInGap(_ reduceMotion: Bool) -> AnyTransition {
+        guard !reduceMotion else { return reveal(true) }
+        return .asymmetric(
+            insertion: reveal(false).animation(.easeOut(duration: 0.1).delay(0.1)),
+            removal: .opacity.animation(.easeOut(duration: 0.06))
+        )
     }
 
     /// `distance` normally, zero under Reduce Motion.

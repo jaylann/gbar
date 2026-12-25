@@ -56,7 +56,7 @@ struct HoverRow<Accessory: View, Content: View>: View {
         .padding(.vertical, Theme.Layout.rowVerticalPadding)
         .frame(minHeight: Theme.Layout.rowMinHeight, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background { highlight }
+        .background { RowHighlight(isFocused: isFocused, isHovering: isHovering) }
         .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous))
         .onHover { isHovering = $0 }
         // A list closing a gap can slide this row under the pointer. Grouped, the row travels as
@@ -64,18 +64,27 @@ struct HoverRow<Accessory: View, Content: View>: View {
         .geometryGroup()
     }
 
-    private var highlight: some View {
+    /// Skip the accessory slot entirely for the `EmptyView` convenience init, so plain rows
+    /// never reserve space or jitter on hover.
+    private var hasAccessory: Bool {
+        Accessory.self != EmptyView.self
+    }
+}
+
+/// The fill and focus ring behind a row. Separate from `HoverRow` for a row that shows its inline
+/// controls instead: the keyboard selection has to stay visible on it.
+struct RowHighlight: View {
+    let isFocused: Bool
+    var isHovering = false
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
         RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
             .fill(fill)
             .strokeBorder(isFocused ? Surface.focusRing : .clear, lineWidth: 1)
             .animation(Motion.respecting(reduceMotion, Motion.hover), value: isHovering)
             .animation(Motion.respecting(reduceMotion, Motion.hover), value: isFocused)
-    }
-
-    /// Skip the accessory slot entirely for the `EmptyView` convenience init, so plain rows
-    /// never reserve space or jitter on hover.
-    private var hasAccessory: Bool {
-        Accessory.self != EmptyView.self
     }
 
     private var fill: Color {

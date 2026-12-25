@@ -188,6 +188,8 @@ struct FakeGitHubAPI: GitHubAPI {
     var batchOmittedRefs: Set<PRRef> = []
     /// Returned by `currentUser()` — the account a token resolves to when validated/added.
     var currentUserResult = GitHubUser(login: "octocat", avatarURL: nil)
+    /// Runs while `currentUser()` is being answered, so a test can change something in between.
+    var duringCurrentUser: (@Sendable () async -> Void)?
     /// Returned by `starredRepos()` — the `owner/name` slugs the account has starred.
     var starredResult: [String] = []
     /// When set, only `starredRepos()` throws — lets tests exercise the best-effort guarantee
@@ -203,6 +205,7 @@ struct FakeGitHubAPI: GitHubAPI {
     var feedErrorsByRepo: [String: Error] = [:]
 
     func currentUser() async throws -> GitHubUser {
+        await duringCurrentUser?()
         if let error {
             throw error
         }

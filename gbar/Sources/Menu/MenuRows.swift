@@ -6,6 +6,13 @@ import SwiftUI
 struct PRRowItem: View {
     let store: AppStore
     let item: AccountItem
+    let rowID: MenuRowID
+    /// The keyboard selection is on this row.
+    let isSelected: Bool
+    /// False while another tab is shown. Tabs stay alive then, and so does a half-typed approval.
+    let isTabVisible: Bool
+    /// Where the row reports its merge picker or approval comment, so Esc can close it.
+    let rowControls: OpenRowControls
     /// Runs an action that may remove this row, and keeps the row listed until it returns (see
     /// `MenuContentView.holdingRows`).
     let holdInList: @MainActor (_ action: @MainActor () async -> Void) async -> Void
@@ -93,6 +100,15 @@ struct PRRowItem: View {
                 }
             }
         }
+        // A comment field on a hidden tab would still take the keys, and Return would submit it.
+        .onChange(of: isTabVisible) { if !isTabVisible { approveFocused = false } }
+        // The field is disabled while an approval is sent and loses the caret. Still open afterwards
+        // means it failed, so give the caret back.
+        .onChange(of: isSubmitting) {
+            guard !isSubmitting, isTabVisible, actionMode == .approve else { return }
+            resumeComment()
+        }
+        .onDisappear { rowControls.closed(rowID) }
     }
 
     /// The morphing middle region: the normal row + hover actions when idle, or an inline
@@ -104,33 +120,37 @@ struct PRRowItem: View {
             // The open-URL button and the quick-action buttons are siblings inside HoverRow
             // (not nested), so tapping Approve/Merge doesn't also fire the row's open-URL
             // action. The accessory only takes hits while revealed (see HoverRow).
-            HoverRow(trailingAccessory: {
-                PRQuickActions(
-                    issue: issue,
-                    isSubmitting: isSubmitting,
-                    showApprove: showApprove,
-                    showMerge: showMerge,
-                    onApprove: { enterApprove() },
-                    onMerge: { setMode(.merge) }
-                )
-            }, content: {
-                Button {
-                    if let url = WebLink.parse(issue.htmlURL) { openURL(url) }
-                } label: {
-                    row()
-                }
-                .buttonStyle(.plain)
-                // Keep the hover-gated Approve/Merge reachable via VoiceOver's actions rotor —
-                // but only the ones actually applicable to this PR.
-                .accessibilityActions {
-                    if showApprove {
-                        Button("Approve \(prLabel)") { enterApprove() }
+            HoverRow(
+                isFocused: isSelected,
+                trailingAccessory: {
+                    PRQuickActions(
+                        issue: issue,
+                        isSubmitting: isSubmitting,
+                        showApprove: showApprove,
+                        showMerge: showMerge,
+                        onApprove: { enterApprove() },
+                        onMerge: { setMode(.merge) }
+                    )
+                },
+                content: {
+                    Button {
+                        if let url = WebLink.parse(issue.htmlURL) { openURL(url) }
+                    } label: {
+                        row()
                     }
-                    if showMerge {
-                        Button("Merge \(prLabel)") { setMode(.merge) }
+                    .buttonStyle(.plain)
+                    // Keep the hover-gated Approve/Merge reachable via VoiceOver's actions rotor —
+                    // but only the ones actually applicable to this PR.
+                    .accessibilityActions {
+                        if showApprove {
+                            Button("Approve \(prLabel)") { enterApprove() }
+                        }
+                        if showMerge {
+                            Button("Merge \(prLabel)") { setMode(.merge) }
+                        }
                     }
                 }
-            })
+            )
         case .merge:
             inlineControls {
                 MergeMethodBar(
@@ -138,7 +158,7 @@ struct PRRowItem: View {
                     submittingMethod: submittingMethod,
                     isSubmitting: isSubmitting,
                     onSelect: { runMerge($0) },
-                    onCancel: { setMode(.idle) }
+                    onCancel: { cancel() }
                 )
             }
             .transition(Motion.transition(
@@ -151,23 +171,26 @@ struct PRRowItem: View {
                     isSubmitting: isSubmitting,
                     focus: $approveFocused,
                     onApprove: { runApprove() },
-                    onCancel: {
-                        approveMessage = ""
-                        setMode(.idle)
-                    }
+                    onCancel: { cancel() }
                 )
                 // Skip the icon column, so the field's text lines up with the PR titles.
                 .padding(.leading, Theme.Layout.rowIconWidth + Theme.Spacing.sm)
             }
             .transition(Motion.reveal(reduceMotion, from: .trailing))
         case let .confirmed(word):
-            HoverRow { row(confirmation: word) }
+            HoverRow(isFocused: isSelected) { row(confirmation: word) }
         }
     }
 
     private func row(confirmation: String? = nil) -> PRRow {
-        PRRow(
-            issue: issue, ci: checks?.status, isStarred: store.isStarred(item), confirmation: confirmation
+        let diff = store.diffStat(for: item)
+        return PRRow(
+            issue: issue,
+            ci: checks?.status,
+            additions: diff?.additions,
+            deletions: diff?.deletions,
+            isStarred: store.isStarred(item),
+            confirmation: confirmation
         )
     }
 
@@ -180,6 +203,7 @@ struct PRRowItem: View {
             .padding(.horizontal, Theme.Spacing.md)
             .padding(.vertical, Theme.Layout.rowVerticalPadding)
             .frame(maxWidth: .infinity, minHeight: Theme.Layout.rowMinHeight)
+            .background { RowHighlight(isFocused: isSelected) }
     }
 
     /// Change the inline action mode with the morph animation. Driven here (not via an ambient
@@ -187,6 +211,20 @@ struct PRRowItem: View {
     /// when a background refresh changes the list.
     private func setMode(_ mode: RowActionMode) {
         withAnimation(Motion.respecting(reduceMotion, Motion.spring)) { actionMode = mode }
+        switch mode {
+        case .approve,
+             .merge: rowControls.opened(rowID) { cancel() }
+        case .confirmed,
+             .idle: rowControls.closed(rowID)
+        }
+    }
+
+    /// Close the merge picker or the approval comment without acting (Cancel, Esc). Not while a
+    /// request is under way: how it ends still has to show.
+    private func cancel() {
+        guard !isSubmitting else { return }
+        approveMessage = ""
+        setMode(.idle)
     }
 
     /// Enter the approve composer and focus its field. `approveFocused` is also set in the
@@ -197,13 +235,26 @@ struct PRRowItem: View {
         approveFocused = true
     }
 
-    /// Submit the approval with the composed (optional) message, then settle back to idle.
+    /// Go on typing where the comment ends. Focusing a field selects all of its text, and the next key
+    /// would wipe it; SwiftUI can only move the caret from macOS 15 on, so this asks the field editor.
+    private func resumeComment() {
+        DispatchQueue.main.async {
+            // Not from under someone who went on to search: Return would then submit the approval.
+            guard !(NSApp.keyWindow?.firstResponder is NSTextView) else { return }
+            approveFocused = true
+            DispatchQueue.main.async {
+                NSApp.sendAction(#selector(NSResponder.moveToEndOfDocument(_:)), to: nil, from: nil)
+            }
+        }
+    }
+
+    /// Submit the approval with the composed (optional) message, then settle back to idle. If it
+    /// fails, the comment stays open as typed for another try; the status strip says why.
     private func runApprove() {
         submit {
-            await store.approve(item, message: approveMessage)
-            let approved = QuickActionOutcome.didApprove(item, in: store)
+            guard await store.approve(item, message: approveMessage) else { return }
             approveMessage = ""
-            if approved { await confirm("Approved") }
+            await confirm("Approved")
             setMode(.idle)
         }
     }
@@ -214,8 +265,7 @@ struct PRRowItem: View {
         submittingMethod = method
         submit {
             await holdInList {
-                await store.merge(item, method: method)
-                if QuickActionOutcome.didMerge(item, in: store) {
+                if await store.merge(item, method: method) {
                     await confirm("Merged")
                 } else {
                     setMode(.idle)
@@ -424,6 +474,7 @@ struct ActionRunRowItem: View {
     let item: AccountActionRun
     let showAccountBadge: Bool
     var isStarred = false
+    var isSelected = false
     var openURL: (URL) -> Void
 
     var body: some View {
@@ -431,7 +482,9 @@ struct ActionRunRowItem: View {
             Button {
                 if let url = WebLink.parse(item.run.htmlURL) { openURL(url) }
             } label: {
-                HoverRow { ActionRunRow(model: ActionRunRow.Model(item, isStarred: isStarred)) }
+                HoverRow(isFocused: isSelected) {
+                    ActionRunRow(model: ActionRunRow.Model(item, isStarred: isStarred))
+                }
             }
             .buttonStyle(.plain)
         }
@@ -443,6 +496,7 @@ struct ReleaseRowItem: View {
     let item: AccountRelease
     let showAccountBadge: Bool
     var isStarred = false
+    var isSelected = false
     var openURL: (URL) -> Void
 
     var body: some View {
@@ -450,7 +504,9 @@ struct ReleaseRowItem: View {
             Button {
                 if let url = WebLink.parse(item.release.htmlURL) { openURL(url) }
             } label: {
-                HoverRow { ReleaseRow(model: ReleaseRow.Model(item, isStarred: isStarred)) }
+                HoverRow(isFocused: isSelected) {
+                    ReleaseRow(model: ReleaseRow.Model(item, isStarred: isStarred))
+                }
             }
             .buttonStyle(.plain)
         }

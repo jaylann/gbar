@@ -10,10 +10,7 @@ struct IssueRow: View {
     var body: some View {
         RowScaffold(
             title: issue.title,
-            meta: MetaLine(isStarred: isStarred, items: [
-                .repo(issue.repositorySlug, number: issue.number),
-                .age(issue.createdAt),
-            ]),
+            meta: meta,
             icon: { StateBadge(state: GitHubState(issue: issue), size: .small) },
             trailing: {
                 if let user = issue.user {
@@ -21,6 +18,13 @@ struct IssueRow: View {
                 }
             }
         )
+    }
+
+    var meta: MetaLine {
+        MetaLine(isStarred: isStarred, items: [
+            .repo(issue.repositorySlug, number: issue.number),
+            .lastUpdate(of: issue),
+        ])
     }
 }
 

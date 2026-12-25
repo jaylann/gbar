@@ -15,6 +15,7 @@ struct DiffStat: View {
                 .foregroundStyle(Theme.Palette.closed)
         }
         .font(Theme.Typography.mono)
+        .fixedSize()
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(additions) additions, \(deletions) deletions")
     }

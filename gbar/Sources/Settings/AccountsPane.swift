@@ -1,14 +1,16 @@
 import SwiftUI
 
 /// The Accounts settings pane: the connected GitHub identities up top (each removable on
-/// hover), then an add-account form that toggles between the two supported credential kinds —
-/// device flow and a pasted personal access token. The technical knobs (OAuth client ID,
-/// Enterprise host) live behind a single "Advanced" disclosure; the client ID defaults to the
-/// baked/stored one, so the common path is one primary button. Sign-out-all lives at the
-/// bottom. All the auth wiring (typed status, error copy) is preserved from the previous form.
+/// hover, from its context menu, or through VoiceOver), then an add-account form that toggles
+/// between the two supported credential kinds — device flow and a pasted personal access token. The
+/// technical knobs (OAuth client ID, Enterprise host) live behind a single "Advanced" disclosure; the
+/// client ID defaults to the baked/stored one, so the common path is one primary button. Sign-out-all
+/// lives at the bottom. The sign-in itself belongs to the store (`AppStore.signInStatus`); this pane
+/// only holds what is typed into the form.
 struct AccountsPane: View {
     @Bindable var store: AppStore
     @Environment(\.openURL) private var openURL
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// The user's explicit client-ID override; blank means "use the baked/stored default".
     @State private var clientID = ""
@@ -19,49 +21,65 @@ struct AccountsPane: View {
     @State private var method: Method = .deviceFlow
     /// Client ID + Enterprise host are off the common path — revealed on demand.
     @State private var showsAdvanced = false
-    /// The live device-flow user code, surfaced as its own copyable card while we poll.
-    @State private var deviceCode: String?
-    /// Typed sign-in state, rendered as a loading / error / success line under the controls.
-    @State private var status: AuthStatus = .idle
-    /// Which entry last ran, so the failure state's "Try again" re-runs the right one.
-    @State private var lastAttempt: Method?
+    /// Accounts that go as soon as the user confirms it.
+    @State private var removal: AccountRemoval?
 
     private enum Method: Hashable {
         case deviceFlow
         case pat
     }
 
-    /// Typed sign-in status backing the add-account section's inline feedback.
-    private enum AuthStatus: Equatable {
-        case idle
-        case working(String)
-        case failure(String)
-        case success(String)
-
-        var isWorking: Bool {
-            if case .working = self { true } else { false }
+    private var sections: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
+            connectedSection
+            addAccountSection
+            if store.isSignedIn {
+                signOutSection
+            }
         }
+        .padding(.horizontal, Theme.Spacing.sm)
+        .padding(.vertical, Theme.Spacing.md)
+        // The store moves these along, so nothing here could wrap them in `withAnimation`. On the
+        // whole column, so everything below a card moves along instead of jumping.
+        .animation(Motion.moving(reduceMotion, Motion.spring), value: store.signInStatus)
+        .animation(Motion.moving(reduceMotion, Motion.spring), value: store.reauthStatus)
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
-                connectedSection
-                addAccountSection
-                if store.isSignedIn {
-                    signOutSection
-                }
+        ScrollView { sections }
+            .onAppear {
+                // Self-host with no usable client ID anywhere: open Advanced so the required field
+                // is visible instead of leaving a mysteriously disabled sign-in button.
+                if effectiveClientID.isEmpty { showsAdvanced = true }
             }
-            .padding(.horizontal, Theme.Spacing.sm)
-            .padding(.vertical, Theme.Spacing.md)
+            .onChange(of: store.signInStatus) { _, status in
+                guard case .succeeded = status else { return }
+                patToken = ""
+                addHost = ""
+            }
+            .onWindowClose {
+                // Don't retain a pasted token in memory after the window closes without a successful add.
+                patToken = ""
+                // The outcome has been seen. A sign-in that still runs keeps going and shows up again.
+                if !store.signInStatus.isWorking { store.cancelSignIn() }
+            }
+            .confirmationDialog(
+                removal?.title ?? "",
+                isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }),
+                titleVisibility: .visible,
+                presenting: removal
+            ) { removal in
+                Button(removal.confirmTitle, role: .destructive) { remove(removal) }
+            } message: { removal in
+                Text(removal.message)
+            }
+    }
+
+    private func remove(_ removal: AccountRemoval) {
+        switch removal {
+        case let .one(account): store.removeAccount(id: account.id)
+        case .all: store.signOutAll()
         }
-        .onAppear {
-            // Self-host with no usable client ID anywhere: open Advanced so the required field
-            // is visible instead of leaving a mysteriously disabled sign-in button.
-            if effectiveClientID.isEmpty { showsAdvanced = true }
-        }
-        // Don't retain a pasted token in memory after the window closes without a successful add.
-        .onDisappear { patToken = "" }
     }
 
     // MARK: Connected accounts
@@ -89,26 +107,33 @@ struct AccountsPane: View {
 
     private func accountRow(_ account: Account) -> some View {
         HoverRow(trailingAccessory: {
-            Button(role: .destructive) {
-                store.removeAccount(id: account.id)
+            // Not destructive by itself: it only asks, like "Sign out of all accounts…" below.
+            Button {
+                removal = .one(account)
             } label: {
                 Image(systemName: "trash")
             }
             .buttonStyle(GBButtonStyle(variant: .icon))
-            .gbTooltip("Remove \(account.login)")
-            .accessibilityLabel("Remove \(account.login)")
+            .gbTooltip("Remove account")
+            .accessibilityLabel("Remove account")
         }, content: {
             HStack(spacing: Theme.Spacing.sm) {
                 Avatar(login: account.login, url: account.avatarImageURL, size: .medium)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(account.login)
                         .font(Theme.Typography.rowTitle)
-                    Text(hostLabel(account.apiBaseURL))
+                    Text(AuthErrorCopy.hostName(account.apiBaseURL))
                         .font(Theme.Typography.caption)
                         .foregroundStyle(.secondary)
                 }
             }
+            // The button only exists under the pointer, so offer the same without one.
+            .accessibilityElement(children: .combine)
+            .accessibilityAction(named: "Remove account") { removal = .one(account) }
         })
+        .contextMenu {
+            Button("Remove account", role: .destructive) { removal = .one(account) }
+        }
     }
 
     // MARK: Add account
@@ -139,34 +164,39 @@ struct AccountsPane: View {
 
     @ViewBuilder
     private var deviceFlowFields: some View {
-        if let deviceCode {
-            DeviceCodeCard(code: deviceCode)
+        if case let .awaitingAuthorization(code, apiBaseURL) = store.signInStatus {
+            DeviceCodeCard(code: code, host: AuthErrorCopy.hostName(apiBaseURL))
+                .transition(Motion.revealInGap(reduceMotion))
         }
-        Button {
-            lastAttempt = .deviceFlow
-            Task { await startDeviceFlow() }
-        } label: {
-            Text("Sign in with GitHub")
+        HStack(spacing: Theme.Spacing.xs) {
+            Button("Sign in with \(addHostName == "github.com" ? "GitHub" : addHostName)") { startSignIn() }
+                .buttonStyle(GBButtonStyle(variant: .primary, isLoading: store.signInStatus.isWorking))
+                .disabled(effectiveClientID.isEmpty || !canSubmit)
+            if store.signInStatus.isCancellable {
+                Button("Cancel", action: store.cancelSignIn)
+                    .buttonStyle(GBButtonStyle(variant: .secondary))
+                    .transition(Motion.reveal(reduceMotion, from: .leading))
+            }
         }
-        .buttonStyle(GBButtonStyle(variant: .primary, isLoading: status.isWorking && lastAttempt == .deviceFlow))
-        .disabled(effectiveClientID.isEmpty || status.isWorking || hostFieldError != nil)
-        Text("Opens github.com in your browser to authorize gbar.")
+        // One piece, so a Cancel that appears while the row makes room for the card travels with it.
+        .geometryGroup()
+        Text("Opens \(addHostName) in your browser to authorize gbar.")
             .font(Theme.Typography.caption)
             .foregroundStyle(.secondary)
     }
 
     @ViewBuilder
     private var patFields: some View {
-        SecureField("Personal access token", text: $patToken)
-            .modifier(SettingsFieldStyle())
-        Button {
-            lastAttempt = .pat
-            Task { await addToken() }
-        } label: {
-            Text("Add token")
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+            SecureField("Personal access token (classic)", text: $patToken)
+                .modifier(SettingsFieldStyle())
+            Text("Needs the repo and notifications scopes. Fine-grained tokens can't read your inbox.")
+                .font(Theme.Typography.caption)
+                .foregroundStyle(.secondary)
         }
-        .buttonStyle(GBButtonStyle(variant: .primary, isLoading: status.isWorking && lastAttempt == .pat))
-        .disabled(patToken.isEmpty || status.isWorking || hostFieldError != nil)
+        Button("Add token") { addToken() }
+            .buttonStyle(GBButtonStyle(variant: .primary, isLoading: store.signInStatus.isWorking))
+            .disabled(patToken.isEmpty || !canSubmit)
     }
 
     /// The technical knobs — OAuth client ID (device flow only) and Enterprise host — behind one
@@ -193,48 +223,29 @@ struct AccountsPane: View {
                         }
                     }
                 }
-                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                    TextField("API base URL", text: $addHost, prompt: Text(store.apiBaseURL.absoluteString))
-                        .modifier(SettingsFieldStyle())
-                    if let hostFieldError {
-                        ValidationHint(message: hostFieldError)
-                    } else {
-                        Text("Leave blank for github.com. For GitHub Enterprise, e.g. https://ghe.example.com/api/v3")
-                            .font(Theme.Typography.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
+                hostField
             }
+            // A running sign-in keeps the values it started with.
+            .disabled(store.signInStatus.isWorking)
         }
     }
 
-    /// Inline sign-in feedback: a spinner while working, a red actionable error with a retry
-    /// affordance on failure, or a green confirmation on success.
-    @ViewBuilder
-    private var statusView: some View {
-        switch status {
-        case .idle:
-            EmptyView()
-        case let .working(message):
-            HStack(spacing: Theme.Spacing.xs) {
-                ProgressView().controlSize(.small)
-                Text(message)
+    private var hostField: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+            TextField("API base URL", text: $addHost, prompt: Text(store.apiBaseURL.absoluteString))
+                .modifier(SettingsFieldStyle())
+            ZStack(alignment: .topLeading) {
+                if let hostFieldError {
+                    ValidationHint(message: hostFieldError)
+                        .transition(Motion.reveal(reduceMotion, from: .top))
+                } else {
+                    Text("Leave blank for github.com. For GitHub Enterprise, e.g. https://ghe.example.com/api/v3")
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                        .transition(Motion.transition(reduceMotion, .opacity))
+                }
             }
-            .font(Theme.Typography.caption)
-            .foregroundStyle(.secondary)
-        case let .failure(message):
-            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                Label(message, systemImage: "exclamationmark.triangle.fill")
-                    .font(Theme.Typography.caption)
-                    .foregroundStyle(Theme.Palette.closed)
-                Button("Try again") { retry() }
-                    .buttonStyle(GBButtonStyle(variant: .secondary))
-                    .disabled(hostFieldError != nil)
-            }
-        case let .success(message):
-            Label(message, systemImage: "checkmark.circle.fill")
-                .font(Theme.Typography.caption)
-                .foregroundStyle(Theme.Palette.open)
+            .animation(Motion.moving(reduceMotion, Motion.fade), value: hostFieldError)
         }
     }
 
@@ -244,7 +255,7 @@ struct AccountsPane: View {
         VStack(alignment: .leading, spacing: 0) {
             Divider()
                 .padding(.vertical, Theme.Spacing.xs)
-            Button("Sign out of all accounts", role: .destructive) { store.signOutAll() }
+            Button("Sign out of all accounts…") { removal = .all(store.accounts) }
                 .buttonStyle(GBButtonStyle(variant: .ghost))
         }
         .padding(.horizontal, Theme.Spacing.md)
@@ -261,6 +272,9 @@ struct AccountsPane: View {
                 guard isOn else { return }
                 // Don't leave a typed token sitting in view memory after switching to device flow.
                 if value != .pat { patToken = "" }
+                // The other way was given up on. Left running, it would block this one, and could add
+                // an account long after the user moved on.
+                store.cancelSignIn()
                 method = value
             }
         )
@@ -274,10 +288,13 @@ struct AccountsPane: View {
         AppConfig.bakedClientID ?? store.oauthClientID
     }
 
+    private var typedClientID: String {
+        clientID.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// The client ID a sign-in actually uses: the typed override when non-blank, else the default.
     private var effectiveClientID: String {
-        let typed = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
-        return typed.isEmpty ? defaultClientID : typed
+        typedClientID.isEmpty ? defaultClientID : typedClientID
     }
 
     /// The host a newly-added account should use: the override field if filled, else the app
@@ -286,77 +303,117 @@ struct AccountsPane: View {
         HostField.resolve(addHost, fallback: store.apiBaseURL)
     }
 
+    /// The website that `resolvedAddURL` signs in on.
+    private var addHostName: String {
+        AuthErrorCopy.hostName(resolvedAddURL ?? store.apiBaseURL)
+    }
+
     /// An inline error when the Advanced host field isn't a usable https base URL (see `HostField`).
     private var hostFieldError: String? {
         HostField.error(addHost)
     }
 
-    private func resetInputs() {
-        patToken = ""
-        addHost = ""
-        deviceCode = nil
+    private var canSubmit: Bool {
+        !store.signInStatus.isWorking && hostFieldError == nil
     }
 
-    private func startDeviceFlow() async {
+    private func startSignIn() {
         guard let apiBaseURL = resolvedAddURL else { return }
-        status = .working("Requesting a device code…")
-        deviceCode = nil
-        do {
-            try await store.addAccountViaDeviceFlow(
-                clientID: effectiveClientID,
-                apiBaseURL: apiBaseURL,
-                openURL: { openURL($0) },
-                onUserCode: { code in
-                    deviceCode = code
-                    status = .working("Waiting for you to authorize in the browser…")
-                }
-            )
-            // Persist the (public) client ID only on success, so a typo'd override that failed to
-            // sign in doesn't get baked into the store and fed to a future 401 reconnect. Only a
-            // typed override is written — the baked default shouldn't overwrite a stored self-host value.
-            if !clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                store.oauthClientID = effectiveClientID
-            }
-            status = .success("Connected \(store.accounts.last.map { "@\($0.login)" } ?? "").")
-            resetInputs()
-        } catch {
-            deviceCode = nil
-            status = .failure(AuthErrorCopy.message(for: error))
-            Log.auth.error("device-flow sign-in failed: \(error, privacy: .public)")
-        }
+        // Only a typed override is worth remembering — the baked default shouldn't overwrite a
+        // stored self-host value.
+        store.signIn(
+            clientID: effectiveClientID, remembersClientID: !typedClientID.isEmpty, apiBaseURL: apiBaseURL
+        ) { [openURL] url in openURL(url) }
     }
 
-    /// Validate + add a pasted PAT. `addAccount` calls `currentUser()`, so a bad/expired token
-    /// fails here with a clear message instead of silently on the first background poll.
-    private func addToken() async {
+    private func addToken() {
         guard let apiBaseURL = resolvedAddURL else { return }
-        status = .working("Validating token…")
-        // Trim so a token copied with a trailing newline/spaces doesn't get rejected as invalid.
-        let token = patToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        do {
-            try await store.addAccount(token: token, kind: .personalAccessToken, apiBaseURL: apiBaseURL)
-            status = .success("Added \(store.accounts.last.map { "@\($0.login)" } ?? "").")
-            resetInputs()
-        } catch {
-            status = .failure(AuthErrorCopy.message(for: error))
-        }
+        store.addToken(patToken, apiBaseURL: apiBaseURL)
     }
 
-    /// Re-run whichever add-account entry the user last attempted. Input fields persist until a
-    /// success, so a retry still has its token / client ID.
+    /// Run the selected method again. Input fields persist until a success, so a retry still has its
+    /// token / client ID.
     private func retry() {
-        switch lastAttempt {
-        case .deviceFlow: Task { await startDeviceFlow() }
-        case .pat: Task { await addToken() }
-        case .none: break
+        switch method {
+        case .deviceFlow: startSignIn()
+        case .pat: addToken()
         }
     }
 }
 
-/// Short, human-readable host for an account's API base URL.
-private func hostLabel(_ url: URL) -> String {
-    guard let host = url.host else { return url.absoluteString }
-    return host == "api.github.com" ? "github.com" : host
+extension AccountsPane {
+    /// Inline sign-in feedback: a spinner while working, a red actionable error with a retry
+    /// affordance on failure, or a green confirmation on success.
+    private var statusView: some View {
+        ZStack(alignment: .topLeading) {
+            switch store.signInStatus {
+            case .idle:
+                EmptyView()
+            case .requestingCode:
+                working("Requesting a device code…")
+            case let .awaitingAuthorization(_, apiBaseURL):
+                working("Waiting for you to authorize gbar on \(AuthErrorCopy.hostName(apiBaseURL))…")
+            case .checkingToken:
+                working("Checking the token…")
+            case .finishing:
+                working("Signed in. Loading…")
+            case let .failed(message):
+                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                    ValidationHint(message: message, severity: .error)
+                    Button("Try again") { retry() }
+                        .buttonStyle(GBButtonStyle(variant: .secondary))
+                        .disabled(!canSubmit || (method == .pat && patToken.isEmpty))
+                }
+                .transition(Motion.reveal(reduceMotion, from: .top))
+            case let .succeeded(login):
+                Label("Connected @\(login).", systemImage: "checkmark.circle.fill")
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(Theme.Palette.open)
+                    .transition(Motion.reveal(reduceMotion, from: .top))
+            }
+        }
+        .geometryGroup() // see `deviceFlowFields`
+    }
+
+    private func working(_ message: String) -> some View {
+        HStack(spacing: Theme.Spacing.xs) {
+            ProgressView().controlSize(.small)
+            Text(message)
+        }
+        .font(Theme.Typography.caption)
+        .foregroundStyle(.secondary)
+        .transition(Motion.reveal(reduceMotion, from: .top))
+    }
+}
+
+/// The question before accounts are removed, naming the ones it is about.
+enum AccountRemoval: Equatable {
+    case one(Account)
+    case all([Account])
+
+    var title: String {
+        switch self {
+        case let .one(account): "Remove \(account.login)?"
+        case .all: "Sign out of all accounts?"
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .one:
+            "gbar deletes its token from the Keychain. You can add the account again at any time."
+        case let .all(accounts):
+            "gbar removes \(accounts.map(\.login).formatted(.list(type: .and))) and deletes "
+                + (accounts.count == 1 ? "its token" : "their tokens") + " from the Keychain."
+        }
+    }
+
+    var confirmTitle: String {
+        switch self {
+        case .one: "Remove account"
+        case .all: "Sign out"
+        }
+    }
 }
 
 /// Validation for the optional Enterprise host override. `URL(string:)` is lenient enough that a

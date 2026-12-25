@@ -24,8 +24,9 @@ struct GbarApp: App {
 
         // A plain `Window` (not a `Settings` scene) so `.hiddenTitleBar` applies: it drops the
         // vibrancy titlebar material that a `Settings` scene forces on and tints wallpaper-side,
-        // letting `Surface.canvas` fill the whole window for one seamless surface. `⌘,` is lost
-        // but irrelevant — this `LSUIElement` agent app opens Settings from the status item only.
+        // letting `Surface.canvas` fill the whole window for one seamless surface. The `⌘,` that a
+        // `Settings` scene brings is lost with it; the popover handles that key itself (see
+        // `MenuKeyboard.swift`).
         Window("gbar Settings", id: "gbar.settings") {
             SettingsView(store: appDelegate.store)
         }

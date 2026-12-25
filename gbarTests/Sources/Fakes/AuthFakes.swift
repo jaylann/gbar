@@ -55,6 +55,23 @@ extension AppStore {
     }
 }
 
+extension XCTestCase {
+    /// Wait until something a background task does has happened.
+    @MainActor
+    func eventually(
+        timeout: TimeInterval = 5,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ condition: () -> Bool
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            guard Date() < deadline else { return XCTFail("timed out", file: file, line: line) }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+}
+
 extension MockURLProtocol {
     /// Answer both legs of the device flow: the code request, then the poll with `tokenJSON`.
     static func stubDeviceFlow(tokenJSON: String = #"{"access_token": "gho_new"}"#) {

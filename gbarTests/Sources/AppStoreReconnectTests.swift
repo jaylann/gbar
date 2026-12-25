@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import gbar
 
@@ -91,6 +92,56 @@ final class AppStoreReconnectTests: XCTestCase {
         XCTAssertNil(vault.get(alice))
         XCTAssertEqual(store.accounts.map(\.login), ["bob"])
         XCTAssertEqual(store.reauthStatus, .idle)
+    }
+
+    // MARK: - Cancel
+
+    private static let pending = #"{"error": "authorization_pending"}"#
+
+    private func isWaitingForTheBrowser(_ store: AppStore) -> Bool {
+        if case .awaitingAuthorization = store.reauthStatus { true } else { false }
+    }
+
+    func testCancelledReconnectChangesNothing() async throws {
+        let alice = try makeAccount("alice")
+        let (store, vault) = try makeStore(accounts: [alice], signedInAs: "alice")
+        store.markSessionExpired(accountID: alice.id)
+        MockURLProtocol.stubDeviceFlow(tokenJSON: Self.pending)
+        store.startReconnect(accountID: alice.id, openURL: OpenURLAction { _ in .handled })
+        try await eventually { self.isWaitingForTheBrowser(store) }
+        XCTAssertEqual(store.reconnectHost, "github.com")
+        let run = store.reconnectTask
+
+        store.cancelReconnect()
+        // The user approves in the browser after all.
+        MockURLProtocol.stubDeviceFlow()
+        await run?.value
+
+        XCTAssertEqual(vault.get(alice), "old-token")
+        XCTAssertEqual(store.reauthStatus, .idle)
+        XCTAssertTrue(store.sessionExpired)
+    }
+
+    /// The cancelled run ends with an error of its own, which must not land on the next one.
+    func testCancelledReconnectLeavesTheNextOneAlone() async throws {
+        let alice = try makeAccount("alice")
+        let (store, vault) = try makeStore(accounts: [alice], signedInAs: "alice")
+        store.markSessionExpired(accountID: alice.id)
+        MockURLProtocol.stubDeviceFlow(tokenJSON: Self.pending)
+        let openURL = OpenURLAction { _ in .handled }
+        store.startReconnect(accountID: alice.id, openURL: openURL)
+        try await eventually { self.isWaitingForTheBrowser(store) }
+        let first = store.reconnectTask
+        store.cancelReconnect()
+
+        MockURLProtocol.stubDeviceFlow()
+        store.startReconnect(accountID: alice.id, openURL: openURL)
+        await first?.value
+        XCTAssertTrue(store.isReconnecting, "got \(store.reauthStatus)")
+        await store.reconnectTask?.value
+
+        XCTAssertEqual(vault.get(alice), "gho_new")
+        XCTAssertFalse(store.sessionExpired)
     }
 
     // MARK: - Client ID per account

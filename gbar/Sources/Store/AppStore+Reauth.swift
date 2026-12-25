@@ -73,9 +73,24 @@ extension AppStore {
         endReconnect()
     }
 
+    /// Stop waiting for the browser; the account stays expired. Whatever GitHub still answers is
+    /// dropped. Once the new token is stored there is nothing left to cancel.
+    func cancelReconnect() {
+        guard isReconnecting, reauthStatus != .finishing else { return }
+        endReconnect()
+    }
+
     private func endReconnect() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
         reauthStatus = .idle
         reauthAccountID = nil
+    }
+
+    /// Whether a running `reconnect` still has a say: it wasn't cancelled, and nothing took its place
+    /// while it waited for GitHub.
+    private func isCurrentReconnect(of account: Account) -> Bool {
+        !Task.isCancelled && reauthAccountID == account.id
     }
 
     // MARK: Reconnect
@@ -113,7 +128,7 @@ extension AppStore {
             // The user can remove the account, or add it again with another token, while the browser
             // is open. Storing this one then would leave a live credential behind that nothing
             // shows, or replace the newer one.
-            guard reauthAccountID == account.id, accounts.contains(where: account.isSameIdentity) else { return }
+            guard isCurrentReconnect(of: account), accounts.contains(where: account.isSameIdentity) else { return }
             try storeToken(token, account.keychainKey)
             recordOAuthClientID(clientID, for: account.id)
             expiredAccountIDs.remove(account.id)
@@ -124,9 +139,9 @@ extension AppStore {
             await refresh(force: true)
             if reauthAccountID == account.id { endReconnect() }
         } catch {
+            guard isCurrentReconnect(of: account) else { return }
             Log.auth.error("reconnect failed: \(error.localizedDescription, privacy: .public)")
-            guard reauthAccountID == account.id else { return }
-            reauthStatus = .failed(AuthErrorCopy.message(for: error))
+            reauthStatus = .failed(AuthErrorCopy.message(for: error, at: account.apiBaseURL))
         }
     }
 
@@ -144,7 +159,7 @@ extension AppStore {
         let client = makeDeviceFlowClient(clientID, AppConfig.webBaseURL(forAPI: account.apiBaseURL))
         let code = try await client.requestDeviceCode(scopes: DeviceFlowClient.defaultScopes)
         // Gone since we asked for the code: don't send the user to the browser for nothing.
-        guard reauthAccountID == account.id else { throw CancellationError() }
+        guard isCurrentReconnect(of: account) else { throw CancellationError() }
         reauthStatus = .awaitingAuthorization(code: code.userCode)
         // Host-returned URL — apply the same http(s) allowlist as every other host link.
         if let url = WebLink.parse(code.verificationUri) { openURL(url) }

@@ -2,7 +2,7 @@ import XCTest
 @testable import gbar
 
 /// What happens to a row between a quick action and the row leaving the list: `HeldRows` keeps it
-/// listed, `QuickActionOutcome` decides whether it may show the success checkmark.
+/// listed, and what `approve` and `merge` return decides whether it may show the success checkmark.
 @MainActor
 final class RowActionTests: XCTestCase {
     private struct Boom: Error {}
@@ -100,7 +100,7 @@ final class RowActionTests: XCTestCase {
         XCTAssertTrue(held.fading.isEmpty)
     }
 
-    // MARK: QuickActionOutcome
+    // MARK: What an action returns
 
     private func loadedStore(_ fake: FakeGitHubAPI) async throws -> (store: AppStore, item: AccountItem) {
         let url = try XCTUnwrap(URL(string: "https://api.github.com"))
@@ -118,43 +118,38 @@ final class RowActionTests: XCTestCase {
         return fake
     }
 
-    func testMergeOutcomeFollowsTheResult() async throws {
+    func testMergeReportsASuccess() async throws {
         let (store, item) = try await loadedStore(fake())
-        XCTAssertFalse(QuickActionOutcome.didMerge(item, in: store), "nothing merged yet")
-        await store.merge(item, method: .squash)
-        XCTAssertTrue(QuickActionOutcome.didMerge(item, in: store))
+        let merged = await store.merge(item, method: .squash)
+        XCTAssertTrue(merged)
     }
 
     func testFailedMergeIsNotASuccess() async throws {
         let (store, item) = try await loadedStore(fake(actionError: Boom()))
-        await store.merge(item, method: .squash)
-        XCTAssertFalse(QuickActionOutcome.didMerge(item, in: store))
+        let merged = await store.merge(item, method: .squash)
+        XCTAssertFalse(merged)
     }
 
-    func testApproveOutcomeFollowsTheResult() async throws {
-        var approving = fake()
-        let (store, item) = try await loadedStore(approving)
-        XCTAssertFalse(QuickActionOutcome.didApprove(item, in: store), "nothing approved yet")
-        approving.reviewsResult = [.stub(login: "octocat", state: "APPROVED")]
-        store.makeAPI = { [approving] _, _ in approving }
-        await store.approve(item)
-        XCTAssertTrue(QuickActionOutcome.didApprove(item, in: store))
+    func testApproveReportsASuccess() async throws {
+        let (store, item) = try await loadedStore(fake())
+        let approved = await store.approve(item)
+        XCTAssertTrue(approved)
     }
 
     func testFailedApproveIsNotASuccess() async throws {
         let (store, item) = try await loadedStore(fake(actionError: Boom()))
-        await store.approve(item)
-        XCTAssertFalse(QuickActionOutcome.didApprove(item, in: store))
+        let approved = await store.approve(item)
+        XCTAssertFalse(approved)
     }
 
     /// Without a token nothing is sent, and the account is flagged for a reconnect.
     func testActionWithoutATokenIsNotASuccess() async throws {
         let (store, item) = try await loadedStore(fake())
         store.tokenForAccount = { _ in nil }
-        await store.merge(item, method: .merge)
-        await store.approve(item)
+        let merged = await store.merge(item, method: .merge)
+        let approved = await store.approve(item)
         XCTAssertTrue(store.sessionExpired)
-        XCTAssertFalse(QuickActionOutcome.didMerge(item, in: store))
-        XCTAssertFalse(QuickActionOutcome.didApprove(item, in: store))
+        XCTAssertFalse(merged)
+        XCTAssertFalse(approved)
     }
 }

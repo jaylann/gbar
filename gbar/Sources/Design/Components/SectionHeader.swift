@@ -1,8 +1,8 @@
 import SwiftUI
 
 /// A quiet uppercase label above a group of rows, with an optional trailing count.
-/// Deliberately low-contrast — groups should be separated by whitespace and these
-/// headers, not by heavy dividers.
+/// Deliberately quiet — groups should be separated by whitespace and these headers, not
+/// by heavy dividers.
 struct SectionHeader: View {
     let title: String
     var count: Int?
@@ -11,7 +11,7 @@ struct SectionHeader: View {
         HStack(spacing: Theme.Spacing.sm) {
             Text(title.uppercased())
                 .font(Theme.Typography.sectionLabel)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
                 .kerning(0.4)
             if let count {
                 CountBadge(count)

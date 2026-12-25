@@ -1,25 +1,30 @@
 import SwiftUI
 
-/// A quiet notice above a tab's content: what went wrong, what's missing or what is under way, with
-/// an optional way to act on it. Never replaces the rows below it.
+/// A quiet notice beside a tab's rows: what went wrong, what's missing or what is under way, with
+/// an optional way to act on it. Never replaces the rows.
 struct MenuBanner: View {
+    enum Style {
+        case warning
+        case progress
+        /// Nothing is wrong, so no warning sign.
+        case hint
+    }
+
     let message: String
-    /// Show a spinner instead of the warning sign.
-    var isProgress = false
+    var style = Style.warning
     var actionTitle: String?
     var action: (() -> Void)?
 
     var body: some View {
         HStack(spacing: Theme.Spacing.xs) {
-            if isProgress {
-                ProgressView().controlSize(.small)
-            } else {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(Theme.Palette.pending)
+            switch style {
+            case .warning: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.Palette.pending)
+            case .progress: ProgressView().controlSize(.small)
+            case .hint: Image(systemName: "info.circle").foregroundStyle(.secondary)
             }
             Text(message)
                 .foregroundStyle(.secondary)
-                .lineLimit(2)
+                .lineLimit(3)
                 .help(message)
             if let actionTitle, let action {
                 Spacer(minLength: Theme.Spacing.sm)
@@ -39,7 +44,8 @@ struct MenuBanner: View {
     VStack(spacing: 0) {
         MenuBanner(message: "Couldn't reach github.com. Check your connection and try again.")
         MenuBanner(message: AuthErrorCopy.sessionExpired, actionTitle: "Reconnect octocat") {}
-        MenuBanner(message: "Starting reconnect…", isProgress: true)
+        MenuBanner(message: "Starting reconnect…", style: .progress)
+        MenuBanner(message: "Some organizations are hidden.", style: .hint)
     }
     .frame(width: Theme.Layout.popoverWidth)
 }

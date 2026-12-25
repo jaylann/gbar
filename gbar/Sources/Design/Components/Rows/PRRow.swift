@@ -32,24 +32,33 @@ struct PRRow: View {
         )
     }
 
-    private var meta: MetaLine {
+    var meta: MetaLine {
         var items: [MetaLine.Item] = [.repo(issue.repositorySlug, number: issue.number)]
         if let login = issue.user?.login { items.append(.text(login)) }
-        items.append(.age(issue.createdAt))
+        items.append(.lastUpdate(of: issue))
         return MetaLine(isStarred: isStarred, items: items)
     }
 
-    @ViewBuilder
     private var details: some View {
-        if let additions, let deletions {
-            DiffStat(additions: additions, deletions: deletions)
-        }
-        if let ci {
-            CIStatusIndicator(status: ci)
-                .frame(width: Theme.Layout.rowIconWidth)
-        }
-        if let user = issue.user {
-            Avatar(login: user.login, url: user.avatarURL.flatMap(URL.init))
+        HStack(spacing: 0) {
+            if let additions, let deletions {
+                // Only where there is room for it: never at the cost of the title, which already
+                // shrinks for the quick actions.
+                ViewThatFits(in: .horizontal) {
+                    DiffStat(additions: additions, deletions: deletions)
+                        .padding(.trailing, Theme.Spacing.sm)
+                    Color.clear.frame(width: 0, height: 0)
+                }
+            }
+            HStack(spacing: Theme.Spacing.sm) {
+                if let ci {
+                    CIStatusIndicator(status: ci)
+                        .frame(width: Theme.Layout.rowIconWidth)
+                }
+                if let user = issue.user {
+                    Avatar(login: user.login, url: user.avatarURL.flatMap(URL.init))
+                }
+            }
         }
     }
 }

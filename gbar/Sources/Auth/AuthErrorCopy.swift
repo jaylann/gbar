@@ -11,16 +11,26 @@ struct LoginMismatch: Error {
 /// transport errors) to a single friendly, actionable line for the sign-in / reconnect UI.
 ///
 /// Pure and UI-free so it's unit-testable and reusable from both the Settings sign-in flow and
-/// the in-place 401 reconnect prompt.
+/// the in-place 401 reconnect prompt. Approving and merging have a wording of their own, see
+/// `message(for:during:on:apiBaseURL:)`.
 enum AuthErrorCopy {
     /// Copy for an account whose token was rejected or is missing, wherever that turned up.
     static let sessionExpired = "Session expired — reconnect in Settings."
 
+    /// The host as people know it: `github.com`, or the Enterprise host.
+    static func hostName(_ apiBaseURL: URL) -> String {
+        AppConfig.webBaseURL(forAPI: apiBaseURL).host ?? "GitHub"
+    }
+
     /// Copy for a host that didn't answer, named because one of several accounts may be the only
     /// one affected (an Enterprise host without the VPN).
     static func unreachable(_ apiBaseURL: URL) -> String {
-        let host = AppConfig.webBaseURL(forAPI: apiBaseURL).host ?? "GitHub"
-        return "Couldn't reach \(host). Check your connection and try again."
+        "Couldn't reach \(hostName(apiBaseURL)). Check your connection and try again."
+    }
+
+    /// `message(for:)` for a sign-in at a known host, which a connection error then names.
+    static func message(for error: Error, at apiBaseURL: URL) -> String {
+        error is URLError ? unreachable(apiBaseURL) : message(for: error)
     }
 
     /// Best-effort friendly message for any error thrown along an auth path.
@@ -73,10 +83,14 @@ enum AuthErrorCopy {
         guard let until, until > Date() else {
             return "Rate limited by GitHub — retrying shortly."
         }
+        return "Rate limited by GitHub — retrying at \(clockTime(until))."
+    }
+
+    private static func clockTime(_ date: Date) -> String {
         let formatter = DateFormatter()
         formatter.dateStyle = .none
         formatter.timeStyle = .short
-        return "Rate limited by GitHub — retrying at \(formatter.string(from: until))."
+        return formatter.string(from: date)
     }
 
     /// Shared copy for an HTTP status, so device-flow and REST failures speak the same language.
@@ -101,5 +115,62 @@ enum AuthErrorCopy {
         default:
             "GitHub returned an error (HTTP \(code)). Try again."
         }
+    }
+}
+
+// MARK: - Actions on a PR
+
+extension AuthErrorCopy {
+    enum QuickAction: String {
+        case approve
+        case merge
+    }
+
+    /// Why an approval or a merge didn't happen, starting with the PR it was for. The same status
+    /// means something else here than at sign-in, where a 404 points at the API base URL.
+    static func message(
+        for error: Error,
+        during action: QuickAction,
+        on ref: String,
+        apiBaseURL: URL
+    )
+    -> String {
+        switch error {
+        case is URLError:
+            "\(ref): \(unreachable(apiBaseURL))"
+        case let GitHubClient.ClientError.http(code):
+            code == 409 && action == .merge
+                ? "\(ref) has new commits. Refresh and check them before you merge."
+                : "\(ref): \(httpMessage(code, during: action))"
+        case let GitHubClient.ClientError.rateLimited(until):
+            "\(ref): \(rateLimitMessage(retryBy: until))"
+        default:
+            "Failed to \(action.rawValue) \(ref)."
+        }
+    }
+
+    private static func httpMessage(_ code: Int, during action: QuickAction) -> String {
+        switch (code, action) {
+        case (403, _):
+            "GitHub refused. Check that your token has the repo scope and write access to the repo."
+        case (404, _):
+            "GitHub couldn't find this PR, or your token can't see it."
+        case (409, .approve):
+            "This PR changed on GitHub. Refresh and try again."
+        case (422, .approve):
+            "GitHub rejected the approval. The PR may be closed, or it may be your own."
+        case (422, .merge):
+            "GitHub rejected the merge. The PR may already be merged or closed."
+        default:
+            httpMessage(code)
+        }
+    }
+
+    /// Unlike a refresh, an action is not repeated by itself, so this says when the user can.
+    private static func rateLimitMessage(retryBy until: Date?) -> String {
+        guard let until, until > Date() else {
+            return "Rate limited by GitHub. Try again in a few minutes."
+        }
+        return "Rate limited by GitHub. Try again at \(clockTime(until))."
     }
 }

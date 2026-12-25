@@ -3,7 +3,7 @@ import SwiftUI
 
 /// Owns the menu-bar status item in place of `MenuBarExtra`, which in `.window` style offers no
 /// right-click menu and no access to the underlying `NSStatusItem`. Left-click toggles an
-/// `NSPopover` hosting `MenuContentView`; right-click pops a Quit menu. The app stays an
+/// `NSPopover` hosting `MenuContentView`; right-click pops a small menu. The app stays an
 /// `LSUIElement` agent (no Dock icon) exactly as it did under `MenuBarExtra`.
 @MainActor
 final class StatusItemController: NSObject, NSApplicationDelegate {
@@ -28,15 +28,18 @@ final class StatusItemController: NSObject, NSApplicationDelegate {
     /// Outside-click / app-resign monitors, live only while the popover is shown. Installed in
     /// `showPopover`, torn down in `popoverDidClose` (so every close path cleans up exactly once).
     private var eventMonitors: [Any] = []
+    /// Hands the popover's key presses to the menu. Started and stopped with `eventMonitors`.
+    private let keyMonitor = MenuKeyMonitor()
 
     private static let symbolName = "chevron.left.forwardslash.chevron.right"
 
     func applicationDidFinishLaunching(_: Notification) {
-        // Wire up desktop notifications and request authorization at launch (not on first
-        // menu-open), so banners can fire from a background poll before the user ever opens the
-        // popover and the OS permission prompt appears at start.
+        // Wire up desktop notifications at launch (not on first menu-open), so banners can fire from
+        // a background poll before the user ever opens the popover. Someone who already has accounts
+        // is asked for permission right away if they never were; a new user only after signing in,
+        // when it is clear what the notifications are about (see `AppStore+AddAccount`).
         store.notifier = notificationService
-        Task { await store.requestNotificationAuthorization() }
+        Task { await store.requestNotificationAuthorizationIfNeeded() }
 
         // Wire up login-item management and read the current registration so the Settings toggle
         // reflects reality from the first open.
@@ -47,7 +50,12 @@ final class StatusItemController: NSObject, NSApplicationDelegate {
         recoveryMonitor.start()
 
         let content = NSHostingController(
-            rootView: MenuContentView(store: store) { [weak self] in self?.openSettings() }
+            rootView: MenuContentView(
+                store: store,
+                openSettings: { [weak self] in self?.openSettings() },
+                closeMenu: { [weak self] in self?.closePopover() },
+                keys: keyMonitor
+            )
         )
         // Let the SwiftUI content drive the popover size (mirrors the old MenuBarExtra window).
         content.sizingOptions = .preferredContentSize
@@ -172,6 +180,7 @@ final class StatusItemController: NSObject, NSApplicationDelegate {
         }) {
             eventMonitors.append(local)
         }
+        if let window = popover.contentViewController?.view.window { keyMonitor.start(in: window) }
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(appDidResignActive),
@@ -185,6 +194,7 @@ final class StatusItemController: NSObject, NSApplicationDelegate {
             NSEvent.removeMonitor(monitor)
         }
         eventMonitors.removeAll()
+        keyMonitor.stop()
         NotificationCenter.default.removeObserver(
             self, name: NSApplication.didResignActiveNotification, object: nil
         )
@@ -207,22 +217,43 @@ final class StatusItemController: NSObject, NSApplicationDelegate {
 
     private func showMenu() {
         guard let button = statusItem?.button else { return }
-        // Dismiss the popover first so the Quit menu doesn't pop up over a still-open panel.
+        // Dismiss the popover first so the menu doesn't pop up over a still-open panel.
         closePopover()
         // A transient menu shown on demand — assigning `statusItem.menu` would hijack left-click too.
-        let menu = NSMenu()
-        let quit = NSMenuItem(title: "Quit gbar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        quit.target = NSApp
-        menu.addItem(quit)
+        let menu = Self.makeMenu(target: self, canRefresh: store.isSignedIn && !store.isRefreshing)
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
+    }
+
+    /// The right-click menu. Its shortcuts are the popover's, and work while the menu is open.
+    static func makeMenu(target: AnyObject, canRefresh: Bool) -> NSMenu {
+        let menu = NSMenu()
+        // Left to AppKit, Refresh would always be enabled, because its target has the action.
+        menu.autoenablesItems = false
+        let refresh = menu.addItem(withTitle: "Refresh", action: #selector(refreshFromMenu), keyEquivalent: "r")
+        refresh.target = target
+        refresh.isEnabled = canRefresh
+        menu.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: ",").target = target
+        menu.addItem(.separator())
+        menu.addItem(
+            withTitle: "Quit gbar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"
+        ).target = NSApp
+        return menu
+    }
+
+    @objc
+    private func refreshFromMenu() {
+        Task { await store.refresh() }
     }
 
     // MARK: Settings
 
     /// Ask the SwiftUI side to open Settings. On macOS 14+ the Settings scene can only be opened
     /// from within the scene graph (`@Environment(\.openSettings)`), so route through the hidden
-    /// `SettingsOpener` window rather than a now-defunct `showSettingsWindow:` selector.
+    /// `SettingsOpener` window rather than a now-defunct `showSettingsWindow:` selector. The popover
+    /// floats above every window and would stay in front of Settings, so it closes first.
+    @objc
     private func openSettings() {
+        closePopover()
         NotificationCenter.default.post(name: .gbarOpenSettings, object: nil)
     }
 }

@@ -41,6 +41,8 @@ struct RowScaffold<Icon: View, Trailing: View>: View {
                 }
                 meta
             }
+            // Before the trailing details, so one that can do without (see `PRRow`) gives way first.
+            .layoutPriority(1)
 
             Spacer(minLength: Theme.Spacing.sm)
 
@@ -59,6 +61,14 @@ struct MetaLine: View {
         /// A git ref (branch or tag): monospaced and link-tinted.
         case ref(String)
         case age(Date)
+        /// The age of the last update, for lists that are sorted by it.
+        case updated(Date)
+
+        /// The age a PR or issue row shows: the last update, which their lists are sorted by. If
+        /// GitHub left it out, the row falls back to the creation date and doesn't claim an update.
+        static func lastUpdate(of issue: SearchIssue) -> Self {
+            issue.updatedAt.map(updated) ?? .age(issue.createdAt)
+        }
     }
 
     var isStarred = false
@@ -98,6 +108,9 @@ struct MetaLine: View {
                 .foregroundStyle(Theme.Palette.link)
         case let .age(date):
             RelativeAge(date: date)
+                .fixedSize()
+        case let .updated(date):
+            RelativeAge(date: date, event: "Updated")
                 .fixedSize()
         }
     }

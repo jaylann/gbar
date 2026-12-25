@@ -7,6 +7,7 @@ struct ExpiredSessionView: View {
     let store: AppStore
     let account: Account
     @Environment(\.openURL) private var openURL
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// The store runs one reconnect at a time; another account's progress is not this one's.
     private var progress: ReauthStatus {
@@ -23,11 +24,16 @@ struct ExpiredSessionView: View {
                     ValidationHint(message: "Session expired. Add this account again below.")
                 }
             case .starting:
-                working("Starting reconnect…")
+                working("Starting reconnect…") {
+                    Spacer(minLength: 0)
+                    Button("Cancel", action: store.cancelReconnect)
+                        .buttonStyle(GBButtonStyle(variant: .secondary))
+                }
             case let .awaitingAuthorization(code):
-                DeviceCodeCard(code: code)
+                DeviceCodeCard(code: code, host: store.reconnectHost, onCancel: store.cancelReconnect)
+                    .transition(Motion.revealInGap(reduceMotion))
             case .finishing:
-                working("Signed in. Loading…")
+                working("Signed in. Loading…") { EmptyView() }
             case let .failed(message):
                 notice(message, actionTitle: "Try again")
             }
@@ -47,10 +53,11 @@ struct ExpiredSessionView: View {
         }
     }
 
-    private func working(_ message: String) -> some View {
+    private func working(_ message: String, @ViewBuilder trailing: () -> some View) -> some View {
         HStack(spacing: Theme.Spacing.xs) {
             ProgressView().controlSize(.small)
             Text(message)
+            trailing()
         }
         .font(Theme.Typography.caption)
         .foregroundStyle(.secondary)
