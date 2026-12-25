@@ -24,8 +24,8 @@ struct Avatar: View {
     }
 
     /// The loaded image once fetched. A cache hit is read synchronously in `body` (below), so this
-    /// only matters for the async miss path — the `LazyVStack` recycles rows constantly while
-    /// scrolling, and re-decoding a fresh `NSImage` per recycle is the classic avatar scroll-jank.
+    /// only matters for the async miss path: the same avatar sits on many rows, and each refresh
+    /// can mount new ones, so decoding a fresh `NSImage` per mount would add up.
     @State private var loaded: NSImage?
     /// The load finished without an image (transport error / non-2xx / decode failure). Kept
     /// distinct from "still loading" so a failed avatar falls back to the identifiable monogram
@@ -97,7 +97,7 @@ struct Avatar: View {
 }
 
 /// Process-wide cache of decoded avatar images. Keyed by URL, it holds the already-decoded
-/// `NSImage` so a recycled `LazyVStack` row rebinding to a seen avatar renders synchronously
+/// `NSImage` so a newly mounted row with an already seen avatar renders synchronously
 /// instead of re-fetching and re-decoding (which `AsyncImage` does on every mount). Concurrent
 /// loads of the same URL are coalesced onto one in-flight task. `@MainActor`-isolated so the
 /// non-`Sendable` `NSImage`s never cross an actor boundary — only `Data` is fetched off-actor.

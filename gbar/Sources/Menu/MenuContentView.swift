@@ -45,29 +45,17 @@ struct MenuContentView: View {
     @State var starredOnly = false
     @State var inboxReason: InboxReason = .all
     @FocusState private var searchFocused: Bool
-    /// Direction the last tab switch travelled, so the content transition slides the incoming
-    /// tab in from the correct side. Set in `tabSelection`'s setter (see `animatedTabContent`
-    /// in `MenuAnimations.swift`). Non-private so that extension can read it.
-    @State var tabForward = true
+    /// Rows kept listed while an action on them runs, so they can leave with an animation.
+    /// Non-private because `holdingRows` in `MenuAnimations.swift` manages it. Must stay a value
+    /// in `@State`: that is what ties a row's removal to the `withAnimation` releasing it.
+    @State var heldRows = HeldRows()
 
     var selectedTab: MenuTab {
         MenuTab(rawValue: selectedTabRaw) ?? .prs
     }
 
     private var tabSelection: Binding<MenuTab> {
-        Binding(
-            get: { MenuTab(rawValue: selectedTabRaw) ?? .prs },
-            // Record travel direction *before* the write so the content transition (driven off
-            // `selectedTab` in `animatedTabContent`) reads the right side. The `@AppStorage`
-            // re-render lands after this `@State` write settles, so `tabForward` is ready.
-            set: { newTab in
-                let all = MenuTab.allCases
-                if let old = all.firstIndex(of: selectedTab), let new = all.firstIndex(of: newTab) {
-                    tabForward = new >= old
-                }
-                selectedTabRaw = newTab.rawValue
-            }
-        )
+        Binding(get: { selectedTab }, set: { selectedTabRaw = $0.rawValue })
     }
 
     var body: some View {
@@ -84,7 +72,7 @@ struct MenuContentView: View {
                         // Cross-fade the tab-specific chips when the tab changes (the chips
                         // themselves carry `.transition(.opacity)`), so they don't pop in.
                         chipsRow
-                            .animation(Motion.respecting(reduceMotion, Motion.spring), value: selectedTab)
+                            .animation(Motion.moving(reduceMotion, Motion.spring), value: selectedTab)
                     }
                     Divider()
                     animatedTabContent
@@ -115,7 +103,7 @@ struct MenuContentView: View {
     // MARK: Top bar
 
     private var header: some View {
-        HStack(spacing: Theme.Spacing.sm) {
+        HStack(spacing: 0) {
             InlineTabBar(tabs: tabItems, selection: tabSelection)
             Spacer(minLength: Theme.Spacing.sm)
             // Nudge the action icons up so their centers meet the tab labels: the tab bar
@@ -178,7 +166,10 @@ struct MenuContentView: View {
                 Image(systemName: "person.2")
             }
         }
-        .menuStyle(.borderlessButton)
+        // Not `.borderlessButton`: it reduces the label to its text and image, which left the bare
+        // initial of the avatar (white on white in light mode).
+        .menuStyle(.button)
+        .buttonStyle(GBButtonStyle(variant: .icon))
         .menuIndicator(.hidden)
         .fixedSize()
         .gbTooltip("Filter by account", edge: .bottom)
@@ -195,8 +186,8 @@ struct MenuContentView: View {
         SearchField(placeholder: searchPlaceholder, text: $searchText, focus: $searchFocused)
             .padding(.horizontal, Theme.Spacing.md)
             .padding(.bottom, Theme.Spacing.sm)
-            // Slide down from under the top bar so the field reads as "moving in".
-            .transition(.move(edge: .top).combined(with: .opacity))
+            // Drift down from under the top bar so the field reads as "moving in".
+            .transition(Motion.reveal(reduceMotion, from: .top))
     }
 
     private var tabItems: [InlineTabBar<MenuTab>.Tab] {
@@ -205,7 +196,7 @@ struct MenuContentView: View {
 
     /// Reveal or dismiss the search field; focus it on open, clear the query on close.
     private func toggleSearch() {
-        withAnimation(Motion.respecting(reduceMotion, Motion.spring)) { searchActive.toggle() }
+        withAnimation(Motion.moving(reduceMotion, Motion.spring)) { searchActive.toggle() }
         if searchActive {
             // The SearchField only mounts once `searchActive` flips and its slide-in transition
             // settles, so setting @FocusState synchronously here targets a field that doesn't yet
@@ -232,7 +223,7 @@ struct MenuContentView: View {
         case .prs: store.prCount
         case .issues: store.issueCount
         case .notifications: store.unreadNotificationCount
-        // Actions surfaces the actionable count (failing / running); Releases is informational.
+        // CI surfaces the actionable count (failing / running); Releases is informational.
         case .actions: store.actionRunsAttentionCount
         case .releases: 0
         }
@@ -255,30 +246,40 @@ struct MenuContentView: View {
     /// `animatedTabContent` can keep every visited tab's body alive in a pager and slide between
     /// them — rather than rebuilding the whole eager list on each switch (the navigation hitch on a
     /// busy PR tab). Non-private so `animatedTabContent` (MenuAnimations.swift) can reach it.
-    @ViewBuilder
     func tabContent(for tab: MenuTab) -> some View {
-        // The Actions/Releases tabs load on their own (repo-feeds) wave — keep their skeleton up
+        // The CI/Releases tabs load on their own (repo-feeds) wave — keep their skeleton up
         // until that wave finishes, independent of the section/inbox first load.
         let repoFeedTab = tab == .actions || tab == .releases
-        if !store.hasLoaded || (repoFeedTab && !store.hasLoadedRepoFeeds) {
-            // Fill the taller body from the top so the skeleton reads like the list it stands
-            // in for, rather than a short block floating mid-popover.
-            LoadingView(fillsHeight: true, reservesDisclosureGutter: tab == .prs)
-                .padding(.horizontal, Theme.Spacing.sm)
-                .padding(.vertical, Theme.Spacing.xs)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        } else {
-            // Only the visible tab filters against the live query; hidden tabs (kept alive by the
-            // keep-alive pager, #61) get an empty query so their `matchesSearch` short-circuits and
-            // their row identities stay stable across keystrokes — no wasted scans on 4/5 tabs (#62).
-            let query = tab == selectedTab ? trimmedSearch : ""
-            switch tab {
-            case .prs: prList(query: query)
-            case .issues: issueList(query: query)
-            case .notifications: notificationList(query: query)
-            case .actions: actionList(query: query)
-            case .releases: releaseList(query: query)
+        let isLoading = !store.hasLoaded || (repoFeedTab && !store.hasLoadedRepoFeeds)
+        return ZStack(alignment: .top) {
+            if isLoading {
+                // Fill the taller body from the top so the skeleton reads like the list it stands
+                // in for, rather than a short block floating mid-popover.
+                LoadingView(fillsHeight: true, reservesDisclosureGutter: tab == .prs)
+                    .padding(.horizontal, Theme.Spacing.sm)
+                    .padding(.vertical, Theme.Spacing.xs)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            } else {
+                loadedContent(for: tab)
             }
+        }
+        // Cross-fades skeleton and list. Not an ambient list animation: the value flips once per
+        // first load, and later refreshes leave it alone.
+        .animation(Motion.respecting(reduceMotion, Motion.fade), value: isLoading)
+    }
+
+    @ViewBuilder
+    private func loadedContent(for tab: MenuTab) -> some View {
+        // Only the visible tab filters against the live query; hidden tabs (kept alive by the
+        // keep-alive pager, #61) get an empty query so their `matchesSearch` short-circuits and
+        // their row identities stay stable across keystrokes — no wasted scans on 4/5 tabs (#62).
+        let query = tab == selectedTab ? trimmedSearch : ""
+        switch tab {
+        case .prs: prList(query: query)
+        case .issues: issueList(query: query)
+        case .notifications: notificationList(query: query)
+        case .actions: actionList(query: query)
+        case .releases: releaseList(query: query)
         }
     }
 
@@ -301,14 +302,12 @@ struct MenuContentView: View {
     }
 
     private func prList(query: String) -> some View {
-        let groups = filteredSections(store.prSections) {
+        let groups = filteredSections(listedPRSections) {
             matchesSearch($0.item.issue, query: query) && prPredicate($0) && starredPredicate($0.item)
         }
         return tabScaffold(isEmpty: groups.isEmpty) {
             emptyState(caughtUpTitle: "No pull requests", caughtUpMessage: "Nothing needs you right now.")
         } content: {
-            // Flat (not `Section`) so `LazyVStack` estimates cleanly — see the container comment
-            // in `tabScaffold`. The header and its rows are plain lazy children of one `ForEach`.
             ForEach(groups, id: \.section.id) { group in
                 SectionHeader(title: group.section.title, count: group.items.count)
                 ForEach(group.items) { item in
@@ -319,14 +318,12 @@ struct MenuContentView: View {
     }
 
     private func issueList(query: String) -> some View {
-        let groups = filteredSections(store.issueSections) {
+        let groups = filteredSections(listedIssueSections) {
             matchesSearch($0.item.issue, query: query) && starredPredicate($0.item)
         }
         return tabScaffold(isEmpty: groups.isEmpty) {
             emptyState(caughtUpTitle: "No issues", caughtUpMessage: "No issues assigned to you.")
         } content: {
-            // Flat (not `Section`) so `LazyVStack` estimates cleanly — see the container comment
-            // in `tabScaffold`. The header and its rows are plain lazy children of one `ForEach`.
             ForEach(groups, id: \.section.id) { group in
                 SectionHeader(title: group.section.title, count: group.items.count)
                 ForEach(group.items) { item in
@@ -337,7 +334,7 @@ struct MenuContentView: View {
     }
 
     private func notificationList(query: String) -> some View {
-        let items = store.visibleNotifications.filter {
+        let items = listedNotifications.filter {
             matchesSearch($0.notification, query: query)
                 && inboxReason.matches($0.notification.reason)
                 && (!starredOnly || store.isStarred($0))
@@ -492,28 +489,23 @@ extension MenuContentView {
 
     // MARK: Rows
 
-    /// A small leading account avatar shown only in the merged multi-account view, so a row's
-    /// provenance is clear. Collapses to nothing when scoped to a single account.
-    @ViewBuilder
-    private func accountBadge(_ item: AccountItem) -> some View {
-        if showsAccountBadges {
-            Avatar(login: item.account.login, url: item.account.avatarImageURL, size: .small)
-                .gbTooltip(item.account.login)
-        }
-    }
-
     /// Route by the item itself, not just its section: a section can contain both PRs and
     /// issues (e.g. a query without `is:pr`/`is:issue`), so PRs always get the CI disclosure +
     /// Approve/Merge and issues stay read-only — whichever tab the section is routed to.
     private func row(_ item: AccountItem) -> some View {
-        HStack(spacing: Theme.Spacing.xs) {
-            accountBadge(item)
+        AccountRow(account: item.account, showsBadge: showsAccountBadges) {
             if item.issue.isPullRequest {
-                PRRowItem(store: store, item: item) { url in openURL(url) }
+                PRRowItem(
+                    store: store,
+                    item: item,
+                    holdInList: { action in await holdingRows([item.id], during: action) },
+                    openURL: { url in openURL(url) }
+                )
             } else {
                 issueRow(item)
             }
         }
+        .opacity(heldRows.fading.contains(item.id) ? 0 : 1)
     }
 
     private func issueRow(_ item: AccountItem) -> some View {
@@ -530,15 +522,11 @@ extension MenuContentView {
     /// while it's unread — the same accessory pattern the PR rows use.
     private func notificationRow(_ item: AccountNotification) -> some View {
         let notification = item.notification
-        return HStack(spacing: Theme.Spacing.xs) {
-            if showsAccountBadges {
-                Avatar(login: item.account.login, url: item.account.avatarImageURL, size: .small)
-                    .gbTooltip(item.account.login)
-            }
+        return AccountRow(account: item.account, showsBadge: showsAccountBadges) {
             HoverRow(trailingAccessory: {
                 if notification.unread {
                     Button {
-                        Task { await store.markRead(item) }
+                        markRead(item)
                     } label: {
                         Image(systemName: "checkmark")
                     }
@@ -558,14 +546,19 @@ extension MenuContentView {
                 // The visible mark-read button is hover-gated; keep the action reachable via
                 // VoiceOver's actions rotor on the always-present row body.
                 .accessibilityAction(named: "Mark as read") {
-                    if notification.unread { Task { await store.markRead(item) } }
+                    if notification.unread { markRead(item) }
                 }
             })
         }
+        .opacity(heldRows.fading.contains(item.id) ? 0 : 1)
+    }
+
+    private func markRead(_ item: AccountNotification) {
+        Task { await holdingRows([item.id]) { await store.markRead(item) } }
     }
 }
 
-/// The Actions and Releases tabs — the per-repo feeds over the watchlist. Split into their own
+/// The CI and Releases tabs — the per-repo feeds over the watchlist. Split into their own
 /// extension so the primary view body stays within the type-length limit.
 extension MenuContentView {
     func actionList(query: String) -> some View {
@@ -601,7 +594,7 @@ extension MenuContentView {
         }
     }
 
-    /// Empty state for the Actions/Releases tabs. When no repos are watched, nudge the user to
+    /// Empty state for the CI/Releases tabs. When no repos are watched, nudge the user to
     /// Settings (there's nothing to fetch) rather than showing a misleading "caught up" reward.
     private func repoFeedEmptyState(caughtUpTitle: String, caughtUpMessage: String) -> some View {
         if isFiltering {
@@ -610,7 +603,7 @@ extension MenuContentView {
             EmptyStateView(
                 intent: .neutral,
                 title: "No repos watched",
-                message: "Add repos in Settings ▸ Watchlist to follow their Actions and releases.",
+                message: "Add repos in Settings ▸ Watchlist to follow their CI runs and releases.",
                 actionTitle: "Open Settings…"
             ) { openSettingsWindow() }
         } else {

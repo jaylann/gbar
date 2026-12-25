@@ -18,45 +18,17 @@ struct ReleaseRow: View {
     let model: Model
 
     var body: some View {
-        HStack(alignment: .center, spacing: Theme.Spacing.sm) {
-            Image(systemName: "shippingbox.fill")
-                .font(Theme.Typography.caption)
-                .foregroundStyle(Theme.Palette.merged)
-                .frame(width: 16)
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: Theme.Spacing.xs) {
-                    Text(model.title)
-                        .font(Theme.Typography.rowTitle)
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    if model.isPrerelease {
-                        Text("pre-release")
-                            .font(Theme.Typography.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, Theme.Spacing.xs)
-                            .background(Surface.controlFill, in: Capsule())
-                    }
-                }
-                metaLine
-            }
-
-            Spacer(minLength: Theme.Spacing.sm)
-        }
-    }
-
-    private var metaLine: some View {
-        HStack(spacing: Theme.Spacing.xs) {
-            StarMarker(isStarred: model.isStarred)
-            Text(model.repo).font(Theme.Typography.mono)
-            Text("· \(model.tag)")
-                .font(Theme.Typography.mono)
-                .foregroundStyle(Theme.Palette.link)
-            Text("· \(model.date.compactAgo())")
-        }
-        .font(Theme.Typography.caption)
-        .foregroundStyle(.secondary)
-        .lineLimit(1)
+        RowScaffold(
+            title: model.title,
+            tag: model.isPrerelease ? "pre-release" : nil,
+            meta: MetaLine(isStarred: model.isStarred, items: [
+                .repo(model.repo),
+                .ref(model.tag),
+                .age(model.date),
+            ]),
+            icon: { Image(systemName: "shippingbox.fill").foregroundStyle(Theme.Palette.merged) },
+            trailing: { EmptyView() }
+        )
     }
 }
 

@@ -33,17 +33,31 @@ struct GBButtonStyle: ButtonStyle {
             configuration.label
                 .font(Theme.Typography.caption.weight(.medium))
                 .opacity(isLoading ? 0 : 1)
-                .overlay { if isLoading { ProgressView().controlSize(.small) } }
+                .overlay { if isLoading { spinner } }
                 .padding(.horizontal, variant == .icon ? 0 : Theme.Spacing.md)
                 .frame(height: 28)
                 .frame(width: variant == .icon ? 28 : nil)
                 .foregroundStyle(foreground)
                 .background(background, in: Capsule(style: .continuous))
-                .opacity(isEnabled ? 1 : 0.4)
+                // A loading button is disabled too, but it is the one thing on screen that is
+                // busy: dimming it would dim its spinner.
+                .opacity(isEnabled || isLoading ? 1 : 0.4)
                 .contentShape(Capsule(style: .continuous))
                 .onHover { isHovering = $0 }
                 .animation(Motion.respecting(reduceMotion, Motion.hover), value: isHovering)
                 .animation(Motion.respecting(reduceMotion, Motion.hover), value: configuration.isPressed)
+                .animation(Motion.respecting(reduceMotion, Motion.fade), value: isLoading)
+        }
+
+        /// The system spinner follows the appearance and turns white in dark mode, which is
+        /// unreadable on the accent fill, so there it always uses its dark (light-mode) look.
+        @ViewBuilder
+        private var spinner: some View {
+            if variant == .primary {
+                ProgressView().controlSize(.small).environment(\.colorScheme, .light)
+            } else {
+                ProgressView().controlSize(.small)
+            }
         }
 
         private var isPressed: Bool {
@@ -52,7 +66,8 @@ struct GBButtonStyle: ButtonStyle {
 
         private var foreground: Color {
             switch variant {
-            case .primary: .white
+            // Dimmed over a dark background the fill turns brown and would swallow dark text.
+            case .primary: isEnabled || isLoading ? Theme.Palette.onAccent : .primary
             case .ghost,
                  .icon,
                  .secondary: .primary

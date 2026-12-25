@@ -227,7 +227,7 @@ struct GeneralPane: View {
                         HStack(spacing: Theme.Spacing.xs) {
                             Text("gbar")
                                 .font(Theme.Typography.rowTitle)
-                                .foregroundStyle(Theme.Palette.accent)
+                                .foregroundStyle(Theme.Palette.accentText)
                             Text("v\(appVersion)")
                                 .font(Theme.Typography.mono)
                                 .foregroundStyle(.secondary)

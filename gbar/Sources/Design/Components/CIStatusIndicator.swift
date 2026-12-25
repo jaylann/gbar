@@ -45,22 +45,43 @@ enum CIStatus {
 }
 
 /// A single CI status glyph. The *running* state gently pulses so motion reads as
-/// "something is happening"; passing/failing are static. Reduce Motion disables the
-/// pulse.
+/// "something is happening"; passing/failing are static, and a change of state cross-fades.
+/// Reduce Motion disables the pulse.
 struct CIStatusIndicator: View {
     let status: CIStatus
 
-    @State private var pulsing = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack {
+            // One identity per status: a glyph that turns to running while its row is on screen
+            // is a new view, so its `onAppear` starts the pulse, and one that finishes takes the
+            // endless pulse animation away with it.
+            StatusGlyph(status: status, pulses: status.isRunning && !reduceMotion)
+                .id(status)
+                .transition(.opacity)
+        }
+        .animation(Motion.respecting(reduceMotion, Motion.fade), value: status)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(status.label)
+    }
+}
+
+private struct StatusGlyph: View {
+    let status: CIStatus
+    let pulses: Bool
+
+    @State private var pulsing = false
 
     var body: some View {
         Image(systemName: status.symbol)
             .font(Theme.Typography.caption)
             .foregroundStyle(status.color)
-            .opacity(status.isRunning && pulsing && !reduceMotion ? 0.45 : 1)
-            .animation(status.isRunning && !reduceMotion ? Motion.pulse : nil, value: pulsing)
-            .onAppear { if status.isRunning { pulsing = true } }
-            .accessibilityLabel(status.label)
+            // Scoped to the opacity. As `.animation(_:value:)` the endless pulse also picked up the
+            // glyph's position when it appeared in a row that was just re-laying out, and the dot
+            // then drifted back and forth across its neighbor.
+            .animation(pulses ? Motion.pulse : nil) { $0.opacity(pulses && pulsing ? 0.45 : 1) }
+            .onAppear { pulsing = pulses }
     }
 }
 

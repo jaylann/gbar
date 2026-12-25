@@ -7,6 +7,8 @@ struct CountBadge: View {
     let value: Int
     var emphasized = false
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     init(_ count: Int, emphasized: Bool = false) {
         value = count
         self.emphasized = emphasized
@@ -17,6 +19,8 @@ struct CountBadge: View {
             Text(value, format: .number)
                 .font(Theme.Typography.caption.weight(.semibold))
                 .monospacedDigit()
+                .contentTransition(Motion.counting(reduceMotion))
+                .animation(Motion.respecting(reduceMotion, Motion.fade), value: value)
                 .foregroundStyle(emphasized ? Theme.Palette.link : .secondary)
                 .padding(.horizontal, Theme.Spacing.xs + 2)
                 .padding(.vertical, 1)

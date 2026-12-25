@@ -8,7 +8,6 @@ struct SkeletonRow: View {
     var reservesDisclosureGutter = false
 
     @State private var pulsing = false
-    @Environment(\.density) private var density
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -20,6 +19,7 @@ struct SkeletonRow: View {
 
             HStack(alignment: .center, spacing: Theme.Spacing.sm) {
                 bar(width: 12, height: 12)
+                    .frame(width: Theme.Layout.rowIconWidth)
                 VStack(alignment: .leading, spacing: 2) {
                     line(width: 210, barHeight: 10, font: Theme.Typography.rowTitle)
                     line(width: 120, barHeight: 8, font: Theme.Typography.caption)
@@ -28,14 +28,14 @@ struct SkeletonRow: View {
             }
         }
         .padding(.horizontal, Theme.Spacing.md)
-        .padding(.vertical, density.rowVerticalPadding)
-        .frame(minHeight: density.rowHeight, alignment: .leading)
+        .padding(.vertical, Theme.Layout.rowVerticalPadding)
+        .frame(minHeight: Theme.Layout.rowMinHeight, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .opacity(reduceMotion ? 0.6 : (pulsing ? 0.4 : 0.7))
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(Motion.pulse) { pulsing = true }
+        // Scoped to the opacity, so the endless animation can't pick up a layout change too.
+        .animation(reduceMotion ? nil : Motion.pulse) {
+            $0.opacity(reduceMotion ? 0.6 : (pulsing ? 0.4 : 0.7))
         }
+        .onAppear { pulsing = !reduceMotion }
         .accessibilityLabel("Loading")
     }
 
@@ -47,7 +47,7 @@ struct SkeletonRow: View {
 
     /// Keep the placeholder's visual bar restrained while deriving its layout height from the
     /// exact font used by the corresponding row text. This prevents the skeleton from collapsing
-    /// to the density minimum when a real two-line row is intrinsically taller.
+    /// to the row minimum when a real two-line row is intrinsically taller.
     private func line(width: CGFloat, barHeight: CGFloat, font: Font) -> some View {
         Text("Placeholder")
             .font(font)
@@ -68,8 +68,6 @@ struct LoadingView: View {
     var fillsHeight = false
     var reservesDisclosureGutter = false
 
-    @Environment(\.density) private var density
-
     var body: some View {
         if fillsHeight {
             GeometryReader { proxy in
@@ -89,14 +87,14 @@ struct LoadingView: View {
         }
     }
 
-    /// A `SkeletonRow` stacks two lines of text, so its real height exceeds the density floor
-    /// (`rowHeight`, just a `minHeight`). Estimate the intrinsic height — biased slightly high so
+    /// A `SkeletonRow` stacks two lines of text, so its real height exceeds the row floor
+    /// (`rowMinHeight`). Estimate the intrinsic height — biased slightly high so
     /// the fitted count rounds *down* and the bottom row is never clipped (the skeleton, unlike
     /// the real list, isn't scrollable).
     private var estimatedRowHeight: CGFloat {
         // rowTitle (~16) + 2pt VStack gap + caption (~13), rounded up.
         let twoLineText: CGFloat = 32
-        return max(density.rowHeight, twoLineText + density.rowVerticalPadding * 2)
+        return max(Theme.Layout.rowMinHeight, twoLineText + Theme.Layout.rowVerticalPadding * 2)
     }
 
     /// One skeleton per row-stride (row height + inter-row gap) that fits the body, clamped

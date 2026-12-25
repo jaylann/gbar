@@ -41,7 +41,7 @@ struct ErrorStateView: View {
     /// Replaces `kind.message` when set — lets a caller show live copy (e.g. a device-flow user
     /// code during an in-place reconnect) while keeping the kind's symbol and title.
     var messageOverride: String?
-    var retryTitle = "Retry"
+    var retryTitle = "Try again"
     var onRetry: (() -> Void)?
 
     var body: some View {

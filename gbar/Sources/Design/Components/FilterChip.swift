@@ -8,6 +8,8 @@ struct FilterChip: View {
     var symbol: String?
     @Binding var isOn: Bool
 
+    static let height: CGFloat = 22
+
     @State private var isHovering = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -22,9 +24,9 @@ struct FilterChip: View {
                 Text(title)
             }
             .font(Theme.Typography.caption.weight(isOn ? .semibold : .regular))
-            .foregroundStyle(isOn ? Theme.Palette.accent : .secondary)
+            .foregroundStyle(isOn ? Theme.Palette.accentText : .secondary)
             .padding(.horizontal, Theme.Spacing.sm)
-            .frame(height: 22)
+            .frame(height: Self.height)
             .background(background, in: Capsule())
             .overlay {
                 Capsule().strokeBorder(isOn ? Theme.Palette.accent.opacity(0.5) : Surface.hairline, lineWidth: 1)

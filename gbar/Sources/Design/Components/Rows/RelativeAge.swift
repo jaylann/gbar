@@ -1,4 +1,18 @@
-import Foundation
+import SwiftUI
+
+/// The age in a row's meta line. Redraws itself every minute, because a row whose data doesn't
+/// change is never redrawn otherwise and would still say "now" hours later.
+struct RelativeAge: View {
+    let date: Date
+
+    var body: some View {
+        TimelineView(.everyMinute) { context in
+            // The timeline's date is the start of the current minute, which can be up to a minute
+            // behind when the row is drawn between two ticks.
+            Text(verbatim: date.compactAgo(relativeTo: max(context.date, .now)))
+        }
+    }
+}
 
 extension Date {
     /// Compact "time ago" for row metadata: `now`, `5m`, `3h`, `2d`, `6w`, `1y`.

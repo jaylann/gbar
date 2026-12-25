@@ -1,42 +1,51 @@
 import SwiftUI
 
-/// The popover's transition wiring — the tab-body swap and the filter-change list animation —
+/// The popover's transition wiring — the tab-body swap and rows leaving a list after an action —
 /// split out of `MenuContentView` to keep that file within the file-length limit.
 extension MenuContentView {
-    /// Every tab's body, kept alive in a horizontal pager and slid into place — the selected tab
-    /// sits at rest, the others park one popover-width off to the side matching their order. This
-    /// replaces the old `.id(selectedTab)` swap, which gave each tab a fresh identity and so
-    /// *rebuilt* its whole (eager) list on every switch — the navigation hitch on a busy PR tab.
-    /// Here each list is built once and switching only re-offsets already-realized bodies, so
-    /// navigation stays smooth however many rows a tab holds. `.animation(value:)` supplies the
-    /// curve (the `@AppStorage`-backed selection can't carry a `withAnimation` transaction), and
-    /// `.clipped()` hides the parked bodies. Non-selected tabs drop hit-testing and accessibility
-    /// so only the visible one is interactive.
+    /// Every tab's body in the shared soft-switch pager, which keeps them all alive.
     var animatedTabContent: some View {
-        ZStack {
-            ForEach(MenuTab.allCases, id: \.self) { tab in
-                tabContent(for: tab)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .opacity(tab == selectedTab ? 1 : 0)
-                    .offset(x: tabOffset(for: tab))
-                    .allowsHitTesting(tab == selectedTab)
-                    .accessibilityHidden(tab != selectedTab)
-            }
+        TabPager(tabs: MenuTab.allCases, selection: selectedTab) { tab in
+            tabContent(for: tab)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .clipped()
-        .animation(Motion.respecting(reduceMotion, Motion.tabSwitch), value: selectedTab)
     }
 
-    /// Resting x-offset for a tab in the pager: `0` for the selected tab, and one popover-width to
-    /// the left/right for tabs ordered before/after it — so a switch slides the incoming body in
-    /// from the correct side (and the outgoing one out the other), whatever the index distance.
-    private func tabOffset(for tab: MenuTab) -> CGFloat {
-        let all = MenuTab.allCases
-        guard let index = all.firstIndex(of: tab), let selected = all.firstIndex(of: selectedTab) else {
-            return 0
+    // MARK: Rows leaving after an action
+
+    /// The store's lists plus the rows still held for a running action. The menu lists these
+    /// instead of the store's own, so a row leaves when it is released, not when it is dropped.
+    var listedPRSections: [LoadedSection] {
+        heldRows.restoring(store.prSections, isInScope: isInScope)
+    }
+
+    var listedIssueSections: [LoadedSection] {
+        heldRows.restoring(store.issueSections, isInScope: isInScope)
+    }
+
+    var listedNotifications: [AccountNotification] {
+        heldRows.restoring(store.visibleNotifications, isInScope: isInScope)
+    }
+
+    private func isInScope(_ account: Account) -> Bool {
+        store.accounts.contains { $0.id == account.id } && (store.accountFilter ?? account.id) == account.id
+    }
+
+    /// Run an action that makes the store drop these rows, and let them fade out and the gap close
+    /// once it returns. Rows the store still has afterwards (the action failed) stay as they are.
+    /// The animation belongs to this one release, so a background refresh never triggers it.
+    func holdingRows(_ ids: Set<String>, during action: @MainActor () async -> Void) async {
+        heldRows.hold(
+            ids, sections: listedPRSections + listedIssueSections, notifications: listedNotifications
+        )
+        await action()
+        guard reduceMotion else {
+            withAnimation(Motion.fade) { heldRows.release(ids) }
+            return
         }
-        if index == selected { return 0 }
-        return index > selected ? Theme.Layout.popoverWidth : -Theme.Layout.popoverWidth
+        // Fade in place first, then close the gap without moving anything.
+        let loaded = Set(store.sections.flatMap(\.items).map(\.id) + store.notifications.map(\.id))
+        withAnimation(Motion.respecting(true, Motion.fade)) { heldRows.fade(ids.subtracting(loaded)) }
+        try? await Task.sleep(for: Motion.reducedFade)
+        heldRows.release(ids)
     }
 }

@@ -1,10 +1,9 @@
 import SwiftUI
 
 /// A compact search field: leading magnifier, a clear button once there's text. Auto-
-/// focuses on open at the call site via `@FocusState` (`⌘F`). Note: inside a
-/// non-activating menu-bar panel the field only receives keystrokes once the panel is
-/// key — `MenuBarExtra(.window)` handles this, but a custom `NSPanel` must be made key
-/// when this field focuses.
+/// focuses on open at the call site via `@FocusState` (`⌘F`). Note: the field only
+/// receives keystrokes once its window is key. `StatusItemController` makes the popover's
+/// window key when it opens.
 struct SearchField: View {
     var placeholder = "Search"
     @Binding var text: String

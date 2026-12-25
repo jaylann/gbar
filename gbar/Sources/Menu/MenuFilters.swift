@@ -46,7 +46,8 @@ extension MenuContentView {
             }
             if selectedTab == .notifications {
                 FilterChip(title: "All", isOn: inboxChipBinding(.all)).transition(.opacity)
-                FilterChip(title: "Review requested", symbol: "eye", isOn: inboxChipBinding(.reviewRequested))
+                // Same words as the PRs tab, and short enough for all five chips to fit.
+                FilterChip(title: "Needs review", symbol: "eye", isOn: inboxChipBinding(.reviewRequested))
                     .transition(.opacity)
                 FilterChip(title: "Mentioned", symbol: "at", isOn: inboxChipBinding(.mentioned)).transition(.opacity)
                 FilterChip(title: "Assigned", symbol: "person", isOn: inboxChipBinding(.assigned)).transition(.opacity)
@@ -54,7 +55,7 @@ extension MenuContentView {
             FilterChip(title: "Starred", symbol: "star", isOn: starredBinding)
             Spacer(minLength: 0)
             if selectedTab == .notifications, !isFiltering, store.unreadNotificationCount > 0 {
-                Button { Task { await store.markAllRead() } } label: {
+                Button { markAllRead() } label: {
                     DoubleCheckmarkIcon()
                 }
                 .buttonStyle(GBButtonStyle(variant: .icon))
@@ -62,8 +63,19 @@ extension MenuContentView {
                 .accessibilityLabel("Mark all as read")
             }
         }
+        // As high as a chip on every tab. The button is taller and only sometimes there; it may
+        // overflow into the padding, but it must not push the list down.
+        .frame(height: FilterChip.height)
         .padding(.horizontal, Theme.Spacing.md)
         .padding(.bottom, Theme.Spacing.sm)
+        // Fade in with the first loaded list. The change comes from the store, without an
+        // animation, so the transition carries its own.
+        .transition(.opacity.animation(Motion.respecting(reduceMotion, Motion.fade)))
+    }
+
+    private func markAllRead() {
+        let ids = Set(listedNotifications.map(\.id))
+        Task { await holdingRows(ids) { await store.markAllRead() } }
     }
 
     /// Drives a `FilterChip` as a radio button: turning one on selects that mode; turning the
@@ -74,7 +86,7 @@ extension MenuContentView {
         Binding(
             get: { prFilter == filter },
             set: { isOn in
-                withAnimation(Motion.respecting(reduceMotion, Motion.spring)) {
+                withAnimation(Motion.moving(reduceMotion, Motion.spring)) {
                     prFilter = isOn ? filter : .all
                 }
             }
@@ -86,7 +98,7 @@ extension MenuContentView {
         Binding(
             get: { inboxReason == reason },
             set: { isOn in
-                withAnimation(Motion.respecting(reduceMotion, Motion.spring)) {
+                withAnimation(Motion.moving(reduceMotion, Motion.spring)) {
                     inboxReason = isOn ? reason : .all
                 }
             }
@@ -99,7 +111,7 @@ extension MenuContentView {
         Binding(
             get: { starredOnly },
             set: { newValue in
-                withAnimation(Motion.respecting(reduceMotion, Motion.spring)) { starredOnly = newValue }
+                withAnimation(Motion.moving(reduceMotion, Motion.spring)) { starredOnly = newValue }
             }
         )
     }
