@@ -102,7 +102,83 @@ final class AppStoreSignInTests: XCTestCase {
         XCTAssertEqual(store.oauthClientID, "typed-id")
     }
 
+    // MARK: What it says at the end
+
+    /// "Connected @…" is about the account that was added, not about whichever comes last.
+    func testAnAccountRemovedWhileItLoadsIsNotAnnounced() async {
+        let other = Account(login: "monalisa", avatarURL: nil, kind: .oauth, apiBaseURL: github)
+        for others in [[], [other]] {
+            let removal = StoreBox()
+            var fake = FakeGitHubAPI()
+            fake.duringSearch = { await removal.remove("octocat") }
+            let store = AppStore(apiBaseURL: github, accounts: others, makeAPI: { [fake] _, _ in fake })
+            store.useFakeAuth(vault: TokenVault())
+            removal.store = store
+
+            store.addToken("ghp_pasted", apiBaseURL: github)
+            await store.signInTask?.value
+
+            XCTAssertEqual(store.accounts, others)
+            XCTAssertEqual(store.signInStatus, .idle)
+        }
+    }
+
+    private func failure(_ store: AppStore) async throws -> String {
+        await store.signInTask?.value
+        guard case let .failed(message) = store.signInStatus else {
+            XCTFail("got \(store.signInStatus)")
+            return ""
+        }
+        return message
+    }
+
+    func testAnUnknownClientIDSaysSo() async throws {
+        let store = makeStore()
+        MockURLProtocol.refuseDeviceCode(status: 404)
+        signIn(store)
+
+        let message = try await failure(store)
+        XCTAssertTrue(message.contains("client ID"), message)
+        XCTAssertFalse(message.contains("API base URL"), message)
+    }
+
+    /// A wrong host is the other 404, and that one is about the API base URL.
+    func testAWrongHostStillPointsAtTheBaseURL() async throws {
+        let store = makeStore(FakeGitHubAPI(error: GitHubClient.ClientError.http(404)))
+        store.addToken("ghp_pasted", apiBaseURL: enterprise)
+
+        let message = try await failure(store)
+        XCTAssertTrue(message.contains("API base URL"), message)
+    }
+
+    /// Nothing tries a sign-in again on its own.
+    func testARateLimitedSignInPromisesNoRetry() async throws {
+        for until in [nil, Date(timeIntervalSinceNow: 600)] {
+            let store = makeStore(FakeGitHubAPI(error: GitHubClient.ClientError.rateLimited(until: until)))
+            store.addToken("ghp_pasted", apiBaseURL: github)
+
+            let message = try await failure(store)
+            XCTAssertTrue(message.contains("Rate limited") && message.contains("Try again"), message)
+            XCTAssertFalse(message.contains("retrying"), message)
+        }
+    }
+
     // MARK: Cancel
+
+    func testSigningOutOfAllStopsASignIn() async throws {
+        let store = makeStore()
+        MockURLProtocol.stubDeviceFlow(tokenJSON: Self.pending)
+        signIn(store)
+        try await eventually { store.signInStatus != .requestingCode }
+        let run = store.signInTask
+
+        store.signOutAll()
+        XCTAssertEqual(store.signInStatus, .idle)
+        MockURLProtocol.stubDeviceFlow() // approved in the browser after all
+        await run?.value
+
+        XCTAssertTrue(store.accounts.isEmpty)
+    }
 
     func testCancellingWhileTheBrowserIsOpenAddsNoAccount() async throws {
         let store = makeStore()
@@ -147,7 +223,7 @@ final class AppStoreSignInTests: XCTestCase {
         MockURLProtocol.stubDeviceFlow()
 
         flow.task = Task {
-            try? await store.addAccountViaDeviceFlow(
+            _ = try? await store.addAccountViaDeviceFlow(
                 clientID: "client-id", apiBaseURL: github, openURL: { _ in }, onUserCode: { _ in }
             )
         }
@@ -191,6 +267,16 @@ final class AppStoreSignInTests: XCTestCase {
         await store.requestNotificationAuthorizationIfNeeded()
 
         XCTAssertEqual(spy.authorizationRequests, 1)
+    }
+}
+
+/// Lets a fake change the store that is calling it.
+@MainActor
+private final class StoreBox {
+    weak var store: AppStore?
+
+    func remove(_ id: Account.ID) {
+        store?.removeAccount(id: id)
     }
 }
 

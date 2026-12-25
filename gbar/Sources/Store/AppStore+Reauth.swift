@@ -80,7 +80,8 @@ extension AppStore {
         endReconnect()
     }
 
-    private func endReconnect() {
+    /// End the reconnect, running or failed, and stop asking GitHub about it.
+    func endReconnect() {
         reconnectTask?.cancel()
         reconnectTask = nil
         reauthStatus = .idle
@@ -141,7 +142,7 @@ extension AppStore {
         } catch {
             guard isCurrentReconnect(of: account) else { return }
             Log.auth.error("reconnect failed: \(error.localizedDescription, privacy: .public)")
-            reauthStatus = .failed(AuthErrorCopy.message(for: error, at: account.apiBaseURL))
+            reauthStatus = .failed(AuthErrorCopy.message(for: error, during: .reconnect, at: account.apiBaseURL))
         }
     }
 

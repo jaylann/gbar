@@ -311,20 +311,19 @@ struct MenuContentView: View {
     }
 
     private func prList(query: String) -> some View {
-        sectionList(prGroups(query: query), in: .prs) {
+        sectionList(prGroups(query: query)) {
             emptyState(caughtUpTitle: "No pull requests", caughtUpMessage: "Nothing needs you right now.")
         }
     }
 
     private func issueList(query: String) -> some View {
-        sectionList(issueGroups(query: query), in: .issues) {
+        sectionList(issueGroups(query: query)) {
             emptyState(caughtUpTitle: "No issues", caughtUpMessage: "No issues assigned to you.")
         }
     }
 
     private func sectionList(
         _ groups: [ItemGroup],
-        in tab: MenuTab,
         @ViewBuilder empty: () -> some View
     )
     -> some View {
@@ -336,7 +335,7 @@ struct MenuContentView: View {
                 SectionHeader(title: group.section.title, count: group.items.count)
                 ForEach(group.items) { item in
                     let id = MenuRowID(list: group.section.id, item: item.id)
-                    row(item, id: id, in: tab).id(id)
+                    row(item, id: id).id(id)
                 }
             }
         }
@@ -433,8 +432,17 @@ extension MenuContentView {
     /// Errors and an expired session, over the end of the list. Above the list it would push the rows
     /// down whenever a background refresh fails or recovers, right under the pointer.
     private var statusStrip: some View {
-        StatusBanner(store: store, isHidden: !store.hasLoaded || showsTakeover, openSettings: openSettings)
+        StatusBanner(store: store, notice: stripNotice, openSettings: openSettings)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { stripHeight = $0 }
+    }
+
+    /// What the strip has to say, unless the tab shows the same thing full-size. It never does that for
+    /// a failed action.
+    private var stripNotice: StatusNotice? {
+        guard store.hasLoaded else { return nil }
+        let notice = store.statusNotice
+        if case .actionFailed = notice { return notice }
+        return showsTakeover ? nil : notice
     }
 
     /// With nothing to keep on screen, an error or an expired session fills the tab instead.
@@ -458,7 +466,7 @@ extension MenuContentView {
     /// Route by the item itself, not just its section: a section can contain both PRs and
     /// issues (e.g. a query without `is:pr`/`is:issue`), so PRs always get the CI disclosure +
     /// Approve/Merge and issues stay read-only — whichever tab the section is routed to.
-    private func row(_ item: AccountItem, id: MenuRowID, in tab: MenuTab) -> some View {
+    private func row(_ item: AccountItem, id: MenuRowID) -> some View {
         AccountRow(account: item.account, showsBadge: showsAccountBadges) {
             if item.issue.isPullRequest {
                 PRRowItem(
@@ -466,8 +474,8 @@ extension MenuContentView {
                     item: item,
                     rowID: id,
                     isSelected: selection == id,
-                    isTabVisible: tab == selectedTab,
                     rowControls: rowControls,
+                    isMenuOpen: { keys.isRunning },
                     holdInList: { action in await holdingRows([item.id], during: action) },
                     openURL: { url in openURL(url) }
                 )

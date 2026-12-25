@@ -85,7 +85,7 @@ final class AuthErrorCopyTests: XCTestCase {
 
     func testRateLimitedWithResetNamesTheTime() {
         let until = Date().addingTimeInterval(600)
-        let message = AuthErrorCopy.message(for: GitHubClient.ClientError.rateLimited(until: until))
+        let message = AuthErrorCopy.rateLimitMessage(until: until)
         XCTAssertTrue(message.localizedCaseInsensitiveContains("rate limited"))
         XCTAssertTrue(message.localizedCaseInsensitiveContains("retrying at"))
     }
@@ -114,10 +114,12 @@ final class AuthErrorCopyTests: XCTestCase {
         XCTAssertEqual(AuthErrorCopy.hostName(github), "github.com")
         XCTAssertEqual(AuthErrorCopy.hostName(enterprise), "ghe.example.com")
 
-        let offline = AuthErrorCopy.message(for: URLError(.notConnectedToInternet), at: enterprise)
+        let offline = AuthErrorCopy.message(for: URLError(.notConnectedToInternet), during: .signIn, at: enterprise)
         XCTAssertTrue(offline.contains("ghe.example.com"), offline)
         let denied = DeviceFlowClient.DeviceFlowError.accessDenied
-        XCTAssertEqual(AuthErrorCopy.message(for: denied, at: enterprise), AuthErrorCopy.message(for: denied))
+        XCTAssertEqual(
+            AuthErrorCopy.message(for: denied, during: .signIn, at: enterprise), AuthErrorCopy.message(for: denied)
+        )
     }
 
     func testUnknownErrorFallsBackToGenericCopy() {

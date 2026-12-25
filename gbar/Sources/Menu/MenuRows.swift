@@ -9,10 +9,9 @@ struct PRRowItem: View {
     let rowID: MenuRowID
     /// The keyboard selection is on this row.
     let isSelected: Bool
-    /// False while another tab is shown. Tabs stay alive then, and so does a half-typed approval.
-    let isTabVisible: Bool
     /// Where the row reports its merge picker or approval comment, so Esc can close it.
     let rowControls: OpenRowControls
+    let isMenuOpen: @MainActor () -> Bool
     /// Runs an action that may remove this row, and keeps the row listed until it returns (see
     /// `MenuContentView.holdingRows`).
     let holdInList: @MainActor (_ action: @MainActor () async -> Void) async -> Void
@@ -43,7 +42,11 @@ struct PRRowItem: View {
     /// Guards against duplicate submits from a rapid double-tap. Owned here (not in the
     /// hover-gated `PRQuickActions`) so it survives the accessory unmounting on hover-out.
     @State private var isSubmitting = false
+    @State private var clickGuard = ClickGuard()
     @FocusState private var approveFocused: Bool
+    /// False while another tab is shown (see `TabPager`). This one stays alive then, and so does a
+    /// half-typed approval.
+    @Environment(\.isEnabled) private var isTabVisible
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// Leading gutter reserved for the disclosure chevron so PR titles align whether or
@@ -157,8 +160,8 @@ struct PRRowItem: View {
                     methods: allowedMergeMethods,
                     submittingMethod: submittingMethod,
                     isSubmitting: isSubmitting,
-                    onSelect: { runMerge($0) },
-                    onCancel: { cancel() }
+                    onSelect: { method in ifMeant { runMerge(method) } },
+                    onCancel: { ifMeant(cancel) }
                 )
             }
             .transition(Motion.transition(
@@ -170,8 +173,9 @@ struct PRRowItem: View {
                     message: $approveMessage,
                     isSubmitting: isSubmitting,
                     focus: $approveFocused,
-                    onApprove: { runApprove() },
-                    onCancel: { cancel() }
+                    onReturn: { runApprove() },
+                    onApprove: { ifMeant(runApprove) },
+                    onCancel: { ifMeant(cancel) }
                 )
                 // Skip the icon column, so the field's text lines up with the PR titles.
                 .padding(.leading, Theme.Layout.rowIconWidth + Theme.Spacing.sm)
@@ -209,14 +213,26 @@ struct PRRowItem: View {
     /// Change the inline action mode with the morph animation. Driven here (not via an ambient
     /// `.animation(value:)` modifier) so the animation only fires on an explicit action, never
     /// when a background refresh changes the list.
-    private func setMode(_ mode: RowActionMode) {
-        withAnimation(Motion.respecting(reduceMotion, Motion.spring)) { actionMode = mode }
+    private func setMode(_ mode: RowActionMode, animated: Bool = true) {
+        withAnimation(animated ? Motion.respecting(reduceMotion, Motion.spring) : nil) { actionMode = mode }
         switch mode {
-        case .approve,
-             .merge: rowControls.opened(rowID) { cancel() }
+        case .approve:
+            clickGuard.controlsOpened()
+            // The comment stays for next time, without the caret (see `MenuKeyMonitor.start`).
+            rowControls.opened(rowID, close: cancel) { approveFocused = false }
+        case .merge:
+            clickGuard.controlsOpened()
+            // The picker doesn't say which PR it is for, and nobody remembers that until next time.
+            rowControls.opened(rowID, close: cancel) { if !isSubmitting { setMode(.idle, animated: false) } }
         case .confirmed,
-             .idle: rowControls.closed(rowID)
+             .idle:
+            rowControls.closed(rowID)
         }
+    }
+
+    /// Run a click on the inline controls, unless it only finishes the double-click that opened them.
+    private func ifMeant(_ action: () -> Void) {
+        if clickGuard.accepts() { action() }
     }
 
     /// Close the merge picker or the approval comment without acting (Cancel, Esc). Not while a
@@ -239,8 +255,9 @@ struct PRRowItem: View {
     /// would wipe it; SwiftUI can only move the caret from macOS 15 on, so this asks the field editor.
     private func resumeComment() {
         DispatchQueue.main.async {
-            // Not from under someone who went on to search: Return would then submit the approval.
-            guard !(NSApp.keyWindow?.firstResponder is NSTextView) else { return }
+            // Not from under someone who went on to search, nor for a menu that has closed meanwhile:
+            // the next Return would then submit the approval.
+            guard isMenuOpen(), !(NSApp.keyWindow?.firstResponder is NSTextView) else { return }
             approveFocused = true
             DispatchQueue.main.async {
                 NSApp.sendAction(#selector(NSResponder.moveToEndOfDocument(_:)), to: nil, from: nil)
@@ -396,6 +413,8 @@ private struct ApproveComposer: View {
     @Binding var message: String
     let isSubmitting: Bool
     var focus: FocusState<Bool>.Binding
+    /// Return in the field. A key press of its own, so never an accident like a double-click.
+    var onReturn: () -> Void
     var onApprove: () -> Void
     var onCancel: () -> Void
 
@@ -405,7 +424,7 @@ private struct ApproveComposer: View {
                 .textFieldStyle(.plain)
                 .font(Theme.Typography.caption)
                 .focused(focus)
-                .onSubmit { onApprove() }
+                .onSubmit { onReturn() }
                 .frame(maxWidth: .infinity)
                 .frame(height: 26)
                 // Just an underline — accented while focused — so the field feels inline rather

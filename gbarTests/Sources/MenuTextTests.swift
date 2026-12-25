@@ -74,6 +74,11 @@ final class MenuTextTests: XCTestCase {
         XCTAssertEqual(store.statusNotice, .error("Failed to load Your PRs."))
         store.markSessionExpired(accountID: alice.id)
         XCTAssertEqual(store.statusNotice, .expired(AuthErrorCopy.sessionExpired))
+        store.reauthStatus = .failed("The code expired.")
+        XCTAssertEqual(store.statusNotice, .reconnectFailed("The code expired."))
+        // An answer to what the user just did. It has no button, so it can't have a wrong one.
+        store.actionError = "octo/repo #7: GitHub refused."
+        XCTAssertEqual(store.statusNotice, .actionFailed("octo/repo #7: GitHub refused."))
         store.reauthStatus = .awaitingAuthorization(code: "ABCD-1234")
         XCTAssertEqual(store.statusNotice, .enterCode("ABCD-1234"))
     }

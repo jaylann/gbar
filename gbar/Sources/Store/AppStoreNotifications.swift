@@ -22,14 +22,10 @@ extension AppStore {
     /// drop an account's notifications only after its PUT succeeds.
     func markAllRead() async {
         var failed = false
-        var expired = false
         for inbox in unreadInboxes() {
             // The account may have been removed or replaced while another one had its turn.
             guard accounts.contains(where: inbox.account.isSameIdentity) else { continue }
-            guard let api = actionAPI(for: inbox.account) else {
-                expired = true
-                continue
-            }
+            guard let api = actionAPI(for: inbox.account) else { continue }
             do {
                 try await api.markAllNotificationsRead(lastReadAt: inbox.fetchedAt)
                 dropNotifications(inbox.threads)
@@ -38,23 +34,14 @@ extension AppStore {
                 // per-thread mark-read and quick-action paths, instead of a generic failure.
                 if case .http(401) = error as? GitHubClient.ClientError {
                     markSessionExpired(accountID: inbox.account.id)
-                    expired = true
                 } else {
                     failed = true
                 }
                 Log.network.error("mark all read failed: \(error.localizedDescription, privacy: .public)")
             }
         }
-        // Surface both signals when they co-occur: an expired account (actionable — offers a
-        // reconnect) alongside a generic failure on another account. Showing only the expired
-        // message would silently drop the generic failure.
-        if expired {
-            lastErrorMessage = failed
-                ? "\(AuthErrorCopy.sessionExpired) Some notifications couldn't be marked read."
-                : AuthErrorCopy.sessionExpired
-        } else {
-            lastErrorMessage = failed ? "Couldn't mark all notifications as read." : nil
-        }
+        // Beside an account that turned out to be expired: the menu shows this first, then that.
+        if failed { actionError = "Couldn't mark all notifications as read." }
     }
 
     /// One account's inbox as listed at some point, and when that list was requested.

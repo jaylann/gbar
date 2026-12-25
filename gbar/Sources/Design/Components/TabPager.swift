@@ -7,7 +7,8 @@ import SwiftUI
 /// Every page stays alive. Giving the selected page a fresh identity instead (`.id(selection)`)
 /// rebuilds its whole eager list on each switch, which hitched on a busy PR tab (#61); here a
 /// switch only changes the opacity and offset of bodies that already exist. Pages that are not
-/// selected take no hits and are hidden from accessibility.
+/// selected are disabled, take no hits and are hidden from accessibility: nothing on them may react
+/// while something else is on screen. A page can tell from `\.isEnabled` whether it is the selected one.
 struct TabPager<Tag: Hashable, Page: View>: View {
     /// In tab-bar order, which decides the side a page drifts in from.
     let tabs: [Tag]
@@ -28,6 +29,8 @@ struct TabPager<Tag: Hashable, Page: View>: View {
                         $0.opacity(isSelected ? 1 : 0)
                     }
                     .offset(x: Self.restingOffset(of: tab, selection: selection, in: tabs, reduceMotion: reduceMotion))
+                    // Takes its controls out of the Tab key's reach, which the next two don't.
+                    .disabled(!isSelected)
                     .allowsHitTesting(isSelected)
                     .accessibilityHidden(!isSelected)
                     // Hidden pages rest almost exactly under the selected one, so keep it on top.

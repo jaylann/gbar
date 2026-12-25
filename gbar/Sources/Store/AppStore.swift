@@ -118,6 +118,9 @@ final class AppStore {
     var hasLoadedRepoFeeds = false
     var isRefreshing = false
     var lastErrorMessage: String?
+    /// Why the user's last action failed, ready to show. Not in `lastErrorMessage`, because every
+    /// refresh rewrites that. Goes with the next action, when the menu closes, and with a sign-out.
+    var actionError: String?
     /// When GitHub last rate-limited us (from `Retry-After` / `X-RateLimit-Reset`), the time access
     /// is expected back. The poll loop and every refresh the user didn't ask for hold off until
     /// then (see `isRateLimited`); `nil` when not rate-limited. Recomputed every refresh, and
@@ -608,13 +611,6 @@ extension AppStore {
         hydrateRepoFeeds(apis: apis)
     }
 
-    /// A client for every account that has a token. One without is missing here.
-    private func currentAPIs() -> [Account.ID: GitHubAPI] {
-        accounts.reduce(into: [:]) { apis, account in
-            apis[account.id] = tokenForAccount(account).map { makeAPI(account.apiBaseURL, $0) }
-        }
-    }
-
     /// Any expired session surfaces the reconnect prompt; otherwise the first other error message
     /// (in account order) wins.
     private func applyErrorState(from loads: [Account.ID: AccountLoad]) {
@@ -638,21 +634,20 @@ extension AppStore {
 
     /// Mark a notification thread read on the server (using its own account's token), then
     /// drop it from the local inbox once the call succeeds (pessimistic). On failure the item
-    /// stays put and the error surfaces via `lastErrorMessage`.
+    /// stays put and the error surfaces via `actionError`.
     func markRead(_ item: AccountNotification) async {
         guard let api = actionAPI(for: item.account) else { return }
         do {
             try await api.markNotificationRead(threadID: item.notification.id)
             notifications.removeAll { $0.id == item.id }
             forgetUnread([item])
-            lastErrorMessage = nil
         } catch {
             // A dead token here means the same thing as on a quick action — flag the account
             // expired and prompt a reconnect rather than a generic, dead-end failure message.
             if case .http(401) = error as? GitHubClient.ClientError {
                 markSessionExpired(accountID: item.account.id)
             } else {
-                lastErrorMessage = "Couldn't mark notification as read."
+                actionError = "Couldn't mark notification as read."
             }
             Log.network.error("mark notification read failed: \(error.localizedDescription, privacy: .public)")
         }
@@ -682,12 +677,14 @@ extension AppStore {
     /// Validate a token against `currentUser()`, then connect it as an account. Throws on an
     /// invalid token (so the caller can show an inline error) and leaves state untouched.
     /// `oauthClientID` is the OAuth app the token came from; nil for a pasted token.
+    @discardableResult
     func addAccount(
         token: String,
         kind: Credential.Kind,
         apiBaseURL: URL,
         oauthClientID: String? = nil
-    ) async throws {
+    ) async throws
+    -> Account {
         let api = makeAPI(apiBaseURL, token)
         let user = try await api.currentUser()
         // Cancelled in just this moment: then the account must not turn up after all.
@@ -712,6 +709,7 @@ extension AppStore {
         // account's data unloaded until the next poll (or never, with polling off). Supersede it so
         // the new account loads now — mirroring `reconnect` (#10).
         await refresh(force: true)
+        return account
     }
 
     /// Remember the OAuth app an account signs in with, once a reconnect has proved that it works.
@@ -776,6 +774,7 @@ extension AppStore {
 
     /// Sign out of every account at once.
     func signOutAll() {
+        cancelSignIn()
         for account in accounts {
             deleteToken(account.keychainKey)
         }
@@ -823,9 +822,9 @@ extension AppStore {
         hasLoaded = false
         expiredAccountIDs = []
         rateLimitedUntil = nil
-        reauthStatus = .idle
-        reauthAccountID = nil
+        endReconnect()
         lastErrorMessage = nil
+        actionError = nil
         // Reset every notification baseline so the next sign-in re-seeds silently instead of
         // firing a banner for every pre-existing item.
         resetNotificationBaselines()

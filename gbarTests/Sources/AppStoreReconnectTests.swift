@@ -144,6 +144,45 @@ final class AppStoreReconnectTests: XCTestCase {
         XCTAssertFalse(store.sessionExpired)
     }
 
+    /// The task itself has to end: left alone it goes on asking GitHub until the code expires.
+    func testALeavingAccountStopsItsReconnect() async throws {
+        for leave in [{ $0.signOutAll() }, { $0.removeAccount(id: "alice") }] as [(AppStore) -> Void] {
+            let alice = try makeAccount("alice")
+            let bob = try makeAccount("bob")
+            let (store, vault) = try makeStore(accounts: [alice, bob], signedInAs: "alice")
+            store.markSessionExpired(accountID: alice.id)
+            MockURLProtocol.stubDeviceFlow(tokenJSON: #"{"error": "authorization_pending"}"#)
+            store.startReconnect(accountID: alice.id, openURL: OpenURLAction { _ in .handled })
+            try await eventually { store.reauthStatus == .awaitingAuthorization(code: "ABCD-1234") }
+            let run = try XCTUnwrap(store.reconnectTask)
+
+            leave(store)
+
+            XCTAssertTrue(run.isCancelled)
+            XCTAssertEqual(store.reauthStatus, .idle)
+            await run.value
+            XCTAssertNil(vault.get(alice))
+        }
+    }
+
+    /// The menu offers this reconnect too, and it has no API base URL or "Advanced" to go to.
+    func testAReconnectErrorDoesNotPointAtTheSignInForm() async throws {
+        let alice = try makeAccount("alice")
+        for status in [404, 401] {
+            let (store, _) = try makeStore(accounts: [alice], signedInAs: "alice")
+            store.markSessionExpired(accountID: alice.id)
+            MockURLProtocol.refuseDeviceCode(status: status)
+
+            await store.reconnect(openURL: { _ in })
+
+            guard case let .failed(message) = store.reauthStatus else {
+                return XCTFail("got \(store.reauthStatus)")
+            }
+            XCTAssertFalse(message.contains("Advanced") || message.contains("API base URL"), message)
+            if status == 404 { XCTAssertTrue(message.contains("Settings"), message) }
+        }
+    }
+
     // MARK: - Client ID per account
 
     func testReconnectUsesTheAccountsOwnClientID() async throws {

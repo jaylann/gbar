@@ -2,15 +2,27 @@ import XCTest
 @testable import gbar
 
 final class NotificationMappingTests: XCTestCase {
+    private func reason(_ raw: String) -> NotificationRow.Model.Reason {
+        NotificationRow.Model.reason(from: raw, subjectType: "PullRequest")
+    }
+
     func testReasonMapping() {
-        XCTAssertEqual(NotificationRow.Model.reason(from: "review_requested"), .reviewRequested)
-        XCTAssertEqual(NotificationRow.Model.reason(from: "mention"), .mention)
-        XCTAssertEqual(NotificationRow.Model.reason(from: "assign"), .assigned)
-        XCTAssertEqual(NotificationRow.Model.reason(from: "state_change"), .stateChange)
-        XCTAssertEqual(NotificationRow.Model.reason(from: "comment"), .commented)
-        XCTAssertEqual(NotificationRow.Model.reason(from: "ci_activity").label, "CI activity")
+        XCTAssertEqual(reason("review_requested"), .reviewRequested)
+        XCTAssertEqual(reason("mention"), .mention)
+        XCTAssertEqual(reason("assign"), .assigned)
+        XCTAssertEqual(reason("state_change"), .stateChange)
+        XCTAssertEqual(reason("comment"), .commented)
+        XCTAssertEqual(reason("ci_activity").label, "CI activity")
         // Unknown reasons fall back to a comment rather than failing.
-        XCTAssertEqual(NotificationRow.Model.reason(from: "subscribed"), .commented)
+        XCTAssertEqual(reason("subscribed"), .commented)
+    }
+
+    /// Watching a repo's releases gives the reason "subscribed", which says nothing about the thread.
+    func testAReleaseIsNotAComment() {
+        let release = GitHubNotification.stub(id: "1", reason: "subscribed", type: "Release")
+        XCTAssertEqual(NotificationRow.Model(release).reason.label, "New release")
+        let mention = GitHubNotification.stub(id: "2", reason: "mention", type: "Release")
+        XCTAssertEqual(NotificationRow.Model(mention).reason, .mention, "a reason that says more wins")
     }
 
     func testSymbolMapping() {

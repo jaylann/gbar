@@ -158,10 +158,10 @@ final class MenuKeysTests: XCTestCase {
         let controls = OpenRowControls()
         var closed: [String] = []
         for item in ["a", "b", "hidden"] {
-            controls.opened(row(item)) {
+            controls.opened(row(item), close: {
                 closed.append(item)
                 controls.closed(self.row(item))
-            }
+            }, menuClosed: {})
         }
         let onScreen = Set(rows("a", "b", "c"))
         XCTAssertTrue(controls.isOpen(in: onScreen))
@@ -169,5 +169,51 @@ final class MenuKeysTests: XCTestCase {
         controls.closeNewest(in: onScreen)
         XCTAssertEqual(closed, ["b", "a"])
         XCTAssertFalse(controls.isOpen(in: onScreen), "a row on another tab doesn't count")
+    }
+
+    // MARK: Closing the menu
+
+    /// Rows on the other tabs too, and a row may close its controls while it is being told.
+    func testEveryRowHearsThatTheMenuClosed() {
+        let controls = OpenRowControls()
+        var told: [String] = []
+        for item in ["a", "b", "hidden"] {
+            controls.opened(row(item), close: {}, menuClosed: {
+                told.append(item)
+                controls.closed(self.row(item))
+            })
+        }
+        controls.menuClosed()
+        controls.menuClosed()
+        XCTAssertEqual(told, ["a", "b", "hidden"])
+    }
+
+    /// Opening stops whatever ran before, which must not count as another closing: an error that came
+    /// in while the menu was closed would go unseen.
+    func testTheMonitorReportsEachClosingOnce() {
+        let monitor = MenuKeyMonitor()
+        var closings = 0
+        monitor.onClose = { closings += 1 }
+        let window = NSWindow()
+        monitor.start(in: window)
+        XCTAssertTrue(monitor.isRunning)
+        XCTAssertEqual(closings, 0)
+        monitor.stop()
+        monitor.stop()
+        XCTAssertFalse(monitor.isRunning)
+        XCTAssertEqual(closings, 1)
+    }
+
+    // MARK: Double-clicks
+
+    func testOnlyTheRestOfADoubleClickIsIgnored() {
+        var guardian = ClickGuard()
+        XCTAssertTrue(guardian.accepts(at: 10, doubleClick: 0.5), "nothing has opened yet")
+        guardian.controlsOpened(at: 10)
+        XCTAssertFalse(guardian.accepts(at: 10.2, doubleClick: 0.5))
+        XCTAssertFalse(guardian.accepts(at: 10.49, doubleClick: 0.5))
+        XCTAssertTrue(guardian.accepts(at: 10.5, doubleClick: 0.5))
+        guardian.controlsOpened(at: 20)
+        XCTAssertFalse(guardian.accepts(at: 20.1, doubleClick: 0.5), "each opening starts anew")
     }
 }

@@ -16,7 +16,7 @@ extension AppStore {
         openURL: @escaping @MainActor (URL) -> Void
     ) {
         runSignIn(from: .requestingCode, apiBaseURL: apiBaseURL) { [self] in
-            try await addAccountViaDeviceFlow(
+            let account = try await addAccountViaDeviceFlow(
                 clientID: clientID,
                 apiBaseURL: apiBaseURL,
                 openURL: openURL,
@@ -24,6 +24,7 @@ extension AppStore {
                 onAuthorized: { signInStatus = .finishing }
             )
             if remembersClientID { oauthClientID = clientID }
+            return account
         }
     }
 
@@ -47,21 +48,23 @@ extension AppStore {
     private func runSignIn(
         from firstStep: SignInStatus,
         apiBaseURL: URL,
-        _ add: @escaping @MainActor () async throws -> Void
+        _ add: @escaping @MainActor () async throws -> Account
     ) {
         guard !signInStatus.isWorking else { return }
         signInStatus = firstStep
         signInTask = Task {
             do {
-                try await add()
+                let added = try await add()
                 guard !Task.isCancelled else { return }
-                signInStatus = .succeeded(login: accounts.last?.login ?? "")
+                // Removed again while it was loading: then there is nothing to announce.
+                let isConnected = accounts.contains(where: added.isSameIdentity)
+                signInStatus = isConnected ? .succeeded(login: added.login) : .idle
                 await requestNotificationAuthorizationIfNeeded()
             } catch {
                 // Cancelled: the status already belongs to whatever came after.
                 guard !Task.isCancelled else { return }
                 Log.auth.error("sign-in failed: \(error.localizedDescription, privacy: .public)")
-                signInStatus = .failed(AuthErrorCopy.message(for: error, at: apiBaseURL))
+                signInStatus = .failed(AuthErrorCopy.message(for: error, during: .signIn, at: apiBaseURL))
             }
         }
     }
@@ -73,13 +76,16 @@ extension AppStore {
     /// card), open the verification page via the injected `openURL`, poll until the user
     /// authorizes, then register the account through `addAccount(token:kind:apiBaseURL:)`.
     /// Failures are thrown for the caller to translate (`AuthErrorCopy`).
+    @discardableResult
     func addAccountViaDeviceFlow(
         clientID: String,
         apiBaseURL: URL,
         openURL: (URL) -> Void,
         onUserCode: (String) -> Void,
         onAuthorized: () -> Void = {}
-    ) async throws {
+    ) async throws
+        -> Account
+    {
         let client = makeDeviceFlowClient(clientID, AppConfig.webBaseURL(forAPI: apiBaseURL))
         let code = try await client.requestDeviceCode(scopes: DeviceFlowClient.defaultScopes)
         // Cancelled while asking: don't send the user to the browser for nothing.
@@ -91,7 +97,7 @@ extension AppStore {
         let token = try await client.pollForToken(code)
         try Task.checkCancellation()
         onAuthorized()
-        try await addAccount(token: token, kind: .oauth, apiBaseURL: apiBaseURL, oauthClientID: clientID)
+        return try await addAccount(token: token, kind: .oauth, apiBaseURL: apiBaseURL, oauthClientID: clientID)
     }
 
     // MARK: Notification permission

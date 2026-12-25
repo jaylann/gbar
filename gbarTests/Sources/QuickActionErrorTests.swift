@@ -24,7 +24,7 @@ final class QuickActionErrorTests: XCTestCase {
         case .approve: await store.approve(item)
         case .merge: await store.merge(item, method: .merge)
         }
-        return try XCTUnwrap(store.lastErrorMessage)
+        return try XCTUnwrap(store.actionError)
     }
 
     func testEveryRefusalNamesThePRAndTheReason() async throws {
@@ -38,6 +38,51 @@ final class QuickActionErrorTests: XCTestCase {
                 XCTAssertTrue(text.contains(word), "\(action) \(code): \(text)")
             }
         }
+    }
+
+    /// Polls come every minute, and a refusal takes longer than that to read and act on.
+    func testTheReasonOutlivesARefresh() async throws {
+        let url = try XCTUnwrap(URL(string: "https://api.github.com"))
+        let account = Account(login: "octocat", avatarURL: nil, kind: .oauth, apiBaseURL: url)
+        var fake = FakeGitHubAPI(defaultResult: [.stub(id: 1, number: 7)], notificationsResult: [.stub(id: "1")])
+        fake.actionError = GitHubClient.ClientError.http(405)
+        let store = AppStore(apiBaseURL: url, accounts: [account], makeAPI: { [fake] _, _ in fake })
+        await store.refresh()
+        let item = try XCTUnwrap(store.sections.first?.items.first)
+        let actions: [(String, () async -> Void)] = [
+            ("octo/repo #7", { await store.approve(item) }),
+            ("octo/repo #7", { await store.merge(item, method: .merge) }),
+            ("as read", { await store.markAllRead() }),
+        ]
+        for (word, action) in actions {
+            await action()
+            await store.refresh()
+            let notice = String(describing: store.statusNotice)
+            XCTAssertTrue(notice.contains(word), "after a refresh the strip says \(notice)")
+        }
+    }
+
+    /// The next action answers for itself, and a sign-out leaves nothing to answer for.
+    func testTheReasonGoesWithTheNextActionAndASignOut() async throws {
+        let url = try XCTUnwrap(URL(string: "https://api.github.com"))
+        let account = Account(login: "octocat", avatarURL: nil, kind: .oauth, apiBaseURL: url)
+        let store = AppStore(apiBaseURL: url, accounts: [account], makeAPI: { _, _ in FakeGitHubAPI() })
+        store.lastErrorMessage = "Failed to load Mine."
+        let item = AccountItem(account: account, issue: .stub(id: 1, number: 7))
+        let actions: [() async -> Void] = [
+            { await store.approve(item) },
+            { await store.merge(item, method: .merge) },
+            { await store.markRead(AccountNotification(account: account, notification: .stub(id: "1"))) },
+        ]
+        for action in actions {
+            store.actionError = "old"
+            await action()
+            XCTAssertNil(store.actionError)
+            XCTAssertEqual(store.lastErrorMessage, "Failed to load Mine.", "a merge doesn't repair a failed load")
+        }
+        store.actionError = "old"
+        store.signOutAll()
+        XCTAssertNil(store.actionError)
     }
 
     func testABlockedMergeSaysWhatBlocksIt() async throws {

@@ -26,11 +26,8 @@ struct SettingsView: View {
             header
             Divider()
             // The same soft switch as the popover's tabs. It keeps the panes alive, so a running
-            // sign-in or a half-typed field is still there after a look at another tab. Disabling the
-            // hidden ones takes their text fields out of the keyboard loop.
-            TabPager(tabs: Tab.allCases, selection: tab) { tab in
-                pane(tab).disabled(tab != self.tab)
-            }
+            // sign-in or a half-typed field is still there after a look at another tab.
+            TabPager(tabs: Tab.allCases, selection: tab) { pane($0) }
         }
         .frame(width: Theme.Layout.settingsWidth, height: Theme.Layout.settingsHeight)
         .background(Surface.canvas)

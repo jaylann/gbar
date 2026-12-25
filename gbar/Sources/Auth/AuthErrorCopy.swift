@@ -28,9 +28,32 @@ enum AuthErrorCopy {
         "Couldn't reach \(hostName(apiBaseURL)). Check your connection and try again."
     }
 
-    /// `message(for:)` for a sign-in at a known host, which a connection error then names.
-    static func message(for error: Error, at apiBaseURL: URL) -> String {
-        error is URLError ? unreachable(apiBaseURL) : message(for: error)
+    /// What was going on, because that decides what the user can do about an error.
+    enum Flow {
+        /// Adding an account in Settings, with the client ID and the API base URL under "Advanced".
+        case signIn
+        /// Renewing the session of an account, in the menu or in Settings. There is nothing to set.
+        case reconnect
+    }
+
+    /// `message(for:)` for a sign-in at a known host, naming that host where it matters.
+    static func message(for error: Error, during flow: Flow, at apiBaseURL: URL) -> String {
+        let host = hostName(apiBaseURL)
+        switch (error, flow) {
+        case (is URLError, _):
+            return unreachable(apiBaseURL)
+        // Asking for a device code is the only step that fails like this, and it answers a client ID
+        // it doesn't know with a 404.
+        case (DeviceFlowClient.DeviceFlowError.http(404), .signIn):
+            return "\(host) doesn't know this OAuth App client ID. Check it under Advanced."
+        case (DeviceFlowClient.DeviceFlowError.http(404), .reconnect):
+            return "\(host) doesn't know the OAuth App this account signed in with. Add the account again in Settings."
+        case (GitHubClient.ClientError.badURL, .reconnect),
+             (GitHubClient.ClientError.http(404), .reconnect):
+            return "\(host) didn't answer as expected. Add the account again in Settings."
+        default:
+            return message(for: error)
+        }
     }
 
     /// Best-effort friendly message for any error thrown along an auth path.
@@ -71,14 +94,15 @@ enum AuthErrorCopy {
         switch error {
         case let .http(code): httpMessage(code)
         case .badURL: "That API base URL looks invalid — check it under Advanced."
-        case let .rateLimited(until): rateLimitMessage(until: until)
+        case let .rateLimited(until): rateLimitMessage(retryBy: until)
         // The batch hydration catches `.graphQL` and falls back to REST, so it never reaches
         // user-facing copy; map it to the generic message defensively.
         case .graphQL: "Something went wrong talking to GitHub. Try again."
         }
     }
 
-    /// Copy for a rate-limited state, naming the retry time when GitHub told us one.
+    /// Copy for a refresh that ran into the rate limit. The next one comes by itself, at the time
+    /// GitHub named if it did.
     static func rateLimitMessage(until: Date?) -> String {
         guard let until, until > Date() else {
             return "Rate limited by GitHub — retrying shortly."
@@ -166,7 +190,8 @@ extension AuthErrorCopy {
         }
     }
 
-    /// Unlike a refresh, an action is not repeated by itself, so this says when the user can.
+    /// Unlike a refresh, an action or a sign-in is not repeated by itself, so this says when the user
+    /// can try again.
     private static func rateLimitMessage(retryBy until: Date?) -> String {
         guard let until, until > Date() else {
             return "Rate limited by GitHub. Try again in a few minutes."

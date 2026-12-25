@@ -29,6 +29,7 @@ struct MenuBanner: View {
             if let actionTitle, let action {
                 Spacer(minLength: Theme.Spacing.sm)
                 Button(actionTitle, action: action)
+                    .lineLimit(1)
                     .buttonStyle(GBButtonStyle(variant: .secondary))
             }
         }

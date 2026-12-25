@@ -1,11 +1,13 @@
 import SwiftUI
 
-/// What the menu's status strip has to say. Only the most pressing thing, in this order: a running or
-/// failed reconnect, an expired session, an error, a quiet hint.
+/// What the menu's status strip has to say. Only the most pressing thing, in this order: a running
+/// reconnect, a failed action, an expired session (and why the last reconnect failed), an error, a
+/// quiet hint.
 enum StatusNotice: Hashable {
     case startingReconnect
     case enterCode(String)
     case finishingReconnect
+    case actionFailed(String)
     case reconnectFailed(String)
     case expired(String)
     case error(String)
@@ -19,10 +21,16 @@ extension AppStore {
         case .starting: .startingReconnect
         case let .awaitingAuthorization(code): .enterCode(code)
         case .finishing: .finishingReconnect
-        case let .failed(message): .reconnectFailed(message)
-        case .idle where sessionExpired: .expired(lastErrorMessage ?? AuthErrorCopy.sessionExpired)
-        case .idle: lastErrorMessage.map(StatusNotice.error) ?? ssoNotice.map(StatusNotice.hint)
+        case .failed,
+             .idle: actionError.map(StatusNotice.actionFailed) ?? settledNotice
         }
+    }
+
+    /// What there is to say with nothing under way and no action to answer for.
+    private var settledNotice: StatusNotice? {
+        if case let .failed(message) = reauthStatus { return .reconnectFailed(message) }
+        if sessionExpired { return .expired(lastErrorMessage ?? AuthErrorCopy.sessionExpired) }
+        return lastErrorMessage.map(StatusNotice.error) ?? ssoNotice.map(StatusNotice.hint)
     }
 }
 
@@ -34,14 +42,12 @@ extension AppStore {
 /// scroll out from under it (see `MenuContentView.statusStrip`).
 struct StatusBanner: View {
     let store: AppStore
-    /// Set while the tab itself shows the same thing full-size.
-    let isHidden: Bool
+    let notice: StatusNotice?
     let openSettings: () -> Void
     @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let notice = isHidden ? nil : store.statusNotice
         ZStack(alignment: .bottom) {
             if let notice {
                 // One strip whatever it says. It grows and shrinks as an opaque block and only its
@@ -83,7 +89,8 @@ struct StatusBanner: View {
             }
         case let .expired(message):
             expiredBanner(message)
-        case let .error(message):
+        case let .actionFailed(message),
+             let .error(message):
             MenuBanner(message: message)
         case let .hint(message):
             MenuBanner(message: message, style: .hint)
@@ -99,7 +106,7 @@ struct StatusBanner: View {
                 store.startReconnect(accountID: account.id, openURL: openURL)
             }
         } else {
-            MenuBanner(message: message, actionTitle: "Open Settings", action: openSettings)
+            MenuBanner(message: message, actionTitle: "Open Settings…", action: openSettings)
         }
     }
 }
@@ -123,7 +130,7 @@ struct ReconnectState: View {
                         store.startReconnect(accountID: account.id, openURL: openURL)
                     }
                 } else {
-                    ErrorStateView(kind: .authExpired, retryTitle: "Open Settings", onRetry: openSettings)
+                    ErrorStateView(kind: .authExpired, retryTitle: "Open Settings…", onRetry: openSettings)
                 }
             case .starting:
                 ErrorStateView(

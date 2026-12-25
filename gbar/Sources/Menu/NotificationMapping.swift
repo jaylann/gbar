@@ -11,7 +11,7 @@ extension NotificationRow.Model {
             id: notification.id,
             repo: notification.repository.fullName,
             title: notification.subject.title,
-            reason: Self.reason(from: notification.reason),
+            reason: Self.reason(from: notification.reason, subjectType: notification.subject.type),
             date: notification.updatedAt,
             isUnread: notification.unread,
             symbol: Self.symbol(forSubjectType: notification.subject.type),
@@ -19,8 +19,9 @@ extension NotificationRow.Model {
         )
     }
 
-    /// GitHub notification `reason` string → display reason. Unknown reasons read as a comment.
-    static func reason(from raw: String) -> Reason {
+    /// GitHub notification `reason` string → display reason. The others only say why the user gets to
+    /// see the thread ("subscribed"), so there the subject decides: a release, or else a comment.
+    static func reason(from raw: String, subjectType: String) -> Reason {
         switch raw {
         case "review_requested": .reviewRequested
         case "mention": .mention
@@ -28,7 +29,7 @@ extension NotificationRow.Model {
         case "state_change": .stateChange
         case "ci_activity": .ciActivity
         case "comment": .commented
-        default: .commented
+        default: subjectType == "Release" ? .released : .commented
         }
     }
 

@@ -73,6 +73,17 @@ extension XCTestCase {
 }
 
 extension MockURLProtocol {
+    /// Refuse the request for a device code. An unknown client ID gets a 404.
+    static func refuseDeviceCode(status: Int) {
+        handler = { request in
+            let url = try XCTUnwrap(request.url)
+            let response = try XCTUnwrap(
+                HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)
+            )
+            return (response, Data(#"{"error": "Not Found"}"#.utf8))
+        }
+    }
+
     /// Answer both legs of the device flow: the code request, then the poll with `tokenJSON`.
     static func stubDeviceFlow(tokenJSON: String = #"{"access_token": "gho_new"}"#) {
         handler = { request in

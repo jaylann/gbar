@@ -239,10 +239,13 @@ struct AccountsPane: View {
                     ValidationHint(message: hostFieldError)
                         .transition(Motion.reveal(reduceMotion, from: .top))
                 } else {
-                    Text("Leave blank for github.com. For GitHub Enterprise, e.g. https://ghe.example.com/api/v3")
-                        .font(Theme.Typography.caption)
-                        .foregroundStyle(.secondary)
-                        .transition(Motion.transition(reduceMotion, .opacity))
+                    // Verbatim, or SwiftUI would turn the example into a link.
+                    Text(
+                        verbatim: "Leave blank for github.com. For GitHub Enterprise, e.g. https://ghe.example.com/api/v3"
+                    )
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(.secondary)
+                    .transition(Motion.transition(reduceMotion, .opacity))
                 }
             }
             .animation(Motion.moving(reduceMotion, Motion.fade), value: hostFieldError)
@@ -342,7 +345,7 @@ struct AccountsPane: View {
 }
 
 extension AccountsPane {
-    /// Inline sign-in feedback: a spinner while working, a red actionable error with a retry
+    /// Inline sign-in feedback: what is going on while working, a red actionable error with a retry
     /// affordance on failure, or a green confirmation on success.
     private var statusView: some View {
         ZStack(alignment: .topLeading) {
@@ -375,14 +378,12 @@ extension AccountsPane {
         .geometryGroup() // see `deviceFlowFields`
     }
 
+    /// Just words: the button above has the spinner.
     private func working(_ message: String) -> some View {
-        HStack(spacing: Theme.Spacing.xs) {
-            ProgressView().controlSize(.small)
-            Text(message)
-        }
-        .font(Theme.Typography.caption)
-        .foregroundStyle(.secondary)
-        .transition(Motion.reveal(reduceMotion, from: .top))
+        Text(message)
+            .font(Theme.Typography.caption)
+            .foregroundStyle(.secondary)
+            .transition(Motion.reveal(reduceMotion, from: .top))
     }
 }
 

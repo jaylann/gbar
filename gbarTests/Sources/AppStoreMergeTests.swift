@@ -160,7 +160,7 @@ final class AppStoreMergeTests: XCTestCase {
 
         await store.merge(item, method: .merge)
 
-        let message = try XCTUnwrap(store.lastErrorMessage)
+        let message = try XCTUnwrap(store.actionError)
         XCTAssertTrue(message.contains("octo/repo #7"), message)
         XCTAssertTrue(message.contains("new commits"), message)
         XCTAssertTrue(store.sections.contains { $0.items.contains { $0.id == item.id } }, "the row stays")
