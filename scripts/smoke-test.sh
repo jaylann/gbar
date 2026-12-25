@@ -46,11 +46,20 @@ fi
 print_crash_report() {
     local report="" query
     for _ in $(seq 1 15); do
-        report="$(find "$HOME/Library/Logs/DiagnosticReports" -name 'gbar-*.ips' -newer "$log" 2>/dev/null | head -1)"
+        report="$(find "$HOME/Library/Logs/DiagnosticReports" -name 'gbar-*.ips' -newer "$log" 2>/dev/null | head -1 || true)"
         [[ -n "$report" ]] && break
         sleep 1
     done
-    if [[ -z "$report" ]]; then echo "no crash report found" >&2; return 0; fi
+    if [[ -z "$report" ]]; then
+        # GitHub's runners don't write one: launch again under the debugger and print where it stops.
+        # Needs get-task-allow, which the ad-hoc build has and a notarized one doesn't.
+        echo "--- no crash report, running under lldb ---" >&2
+        lldb --batch -o run -k "bt 40" -k quit -- "$binary" >&2 2>&1 &
+        local debugger=$!
+        for _ in $(seq 1 45); do kill -0 "$debugger" 2>/dev/null || break; sleep 1; done
+        kill "$debugger" 2>/dev/null || true
+        return 0
+    fi
     echo "--- crash report ---" >&2
     # The first line is a header, the rest is one JSON object.
     # shellcheck disable=SC2016 # jq variables, not shell ones
