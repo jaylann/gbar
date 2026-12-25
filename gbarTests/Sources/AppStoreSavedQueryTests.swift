@@ -131,6 +131,23 @@ final class AppStoreSavedQueryTests: XCTestCase {
         XCTAssertEqual(sections.map(\.id), ["a", "d"])
     }
 
+    /// v0.6.0 ran queries without a title. Stored ones get their search as the title, so an update
+    /// doesn't silently take a section out of the menu.
+    func testUntitledQueryFromAnOlderVersionKeepsRunning() {
+        let sections = decode("""
+        [
+          {"id":"assigned-prs","title":"Assigned PRs","query":"is:open is:pr assignee:@me"},
+          {"id":"5F0E8A3C-7C1B-4B7E-9C39-3D1F0B8E2A11","title":"","query":" is:open is:pr label:bug ","kind":"prs"},
+          {"id":"A2D47B60-0B0E-4D0B-8E0C-6B7C1C3A9F02","title":"  ","query":""}
+        ]
+        """)
+
+        XCTAssertEqual(sections.map(\.title), ["Assigned PRs", "is:open is:pr label:bug", "  "])
+        XCTAssertEqual(sections.map(\.isRunnable), [true, true, false])
+        XCTAssertEqual(sections[1].query, " is:open is:pr label:bug ")
+        XCTAssertEqual(sections[1].kind, .prs)
+    }
+
     func testEmptyListIsAChoiceAndAnUnreadableOneIsNot() {
         XCTAssertEqual(decode("[]"), [])
         XCTAssertEqual(decode(#"[{"id": "b"}]"#), SearchQuery.defaults)

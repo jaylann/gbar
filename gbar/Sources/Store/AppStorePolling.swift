@@ -20,7 +20,7 @@ extension AppStore {
                 guard let self, self.isSignedIn, self.pollInterval > 0 else { return }
                 // `refresh()` is single-flight, so a menu-triggered or manual refresh already in
                 // flight coalesces here rather than racing this poll tick. See #10.
-                await self.refresh()
+                await self.refresh(isAutomatic: true)
                 // CI hydration outlives `refresh()` and can run into a limit while we sleep, so
                 // look again after waking up instead of polling straight into it.
                 repeat {
@@ -72,7 +72,7 @@ extension AppStore {
     /// only prolongs that. The refresh button calls `refresh()` and always goes through.
     func refreshUnlessLimited(force: Bool = false) async {
         guard !isRateLimited else { return }
-        await refresh(force: force)
+        await refresh(force: force, isAutomatic: true)
     }
 
     /// How old the lists may be for an opening menu to show them as they are. A refresh costs one

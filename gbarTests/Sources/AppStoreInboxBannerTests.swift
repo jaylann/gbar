@@ -80,6 +80,57 @@ final class AppStoreInboxBannerTests: XCTestCase {
         XCTAssertEqual(spy.posts.map(\.body), ["Thread a"])
     }
 
+    // MARK: - Threads that stay unread
+
+    /// Thread "a", last touched at `hour`, with `comment` as its latest.
+    private func discussed(at hour: Int, comment: Int) -> GitHubNotification {
+        .stub(
+            id: "a",
+            title: "Thread a",
+            latestCommentURL: "https://api.github.com/repos/octo/repo/issues/comments/\(comment)",
+            updatedAt: String(format: "2026-03-01T%02d:00:00Z", hour)
+        )
+    }
+
+    /// Bots keep one comment up to date: a deploy's progress, the coverage. Each edit moves the
+    /// thread's `updated_at`.
+    func testCommentABotKeepsEditingIsAnnouncedOnce() async throws {
+        let (store, spy) = try await seededStore([])
+
+        for hour in 10...13 {
+            await poll(store, [discussed(at: hour, comment: 1)])
+        }
+
+        XCTAssertEqual(spy.posts.map(\.body), ["Thread a"])
+    }
+
+    func testEditInAThreadThatWasThereBeforeStaysQuiet() async throws {
+        let (store, spy) = try await seededStore([discussed(at: 10, comment: 1)])
+
+        await poll(store, [discussed(at: 11, comment: 1)])
+
+        XCTAssertEqual(spy.posts, [])
+    }
+
+    func testSecondCommentOnAnUnreadThreadIsAnnounced() async throws {
+        let (store, spy) = try await seededStore([])
+        await poll(store, [discussed(at: 10, comment: 1)])
+
+        await poll(store, [discussed(at: 11, comment: 2)])
+
+        XCTAssertEqual(spy.posts.map(\.body), ["Thread a", "Thread a"])
+    }
+
+    /// Read on the web and touched again later. Which comment it was no longer matters.
+    func testThreadThatWasReadElsewhereIsNewAgain() async throws {
+        let (store, spy) = try await seededStore([discussed(at: 10, comment: 1)])
+        await poll(store, [])
+
+        await poll(store, [discussed(at: 11, comment: 1)])
+
+        XCTAssertEqual(spy.posts.map(\.body), ["Thread a"])
+    }
+
     // MARK: - The threshold
 
     /// Emptying the inbox must not reset what has been seen.
@@ -111,7 +162,7 @@ final class AppStoreInboxBannerTests: XCTestCase {
         let bobsHost = bob.apiBaseURL
         let busy = [thread("a", at: 20)]
         let quiet = [thread("b", at: 5)]
-        let reply = [thread("b", at: 6)]
+        let more = [thread("c", at: 6), thread("b", at: 5)]
         let store = AppStore(apiBaseURL: alice.apiBaseURL, accounts: [alice, bob], makeAPI: { url, _ in
             FakeGitHubAPI(notificationsResult: url == bobsHost ? quiet : busy)
         })
@@ -119,10 +170,10 @@ final class AppStoreInboxBannerTests: XCTestCase {
         store.notifier = spy
         await store.refresh()
 
-        store.makeAPI = { url, _ in FakeGitHubAPI(notificationsResult: url == bobsHost ? reply : busy) }
+        store.makeAPI = { url, _ in FakeGitHubAPI(notificationsResult: url == bobsHost ? more : busy) }
         await store.refresh()
 
-        XCTAssertEqual(spy.posts.map(\.body), ["Thread b"])
+        XCTAssertEqual(spy.posts.map(\.body), ["Thread c"])
     }
 
     // MARK: - Where the banner leads

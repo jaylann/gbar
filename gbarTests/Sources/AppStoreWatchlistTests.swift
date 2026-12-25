@@ -199,4 +199,121 @@ final class AppStoreWatchlistTests: XCTestCase {
             XCTAssertNil(store.watchRepoIssue("octo/typo"))
         }
     }
+
+    // MARK: - Repos an account can't see
+
+    /// What the poll loop and opening the menu do, as opposed to the refresh button.
+    private func loadAutomatically(_ store: AppStore) async {
+        await store.refreshUnlessLimited()
+        await store.awaitRepoFeedsHydration()
+    }
+
+    /// Runs and releases cost a request each, for every repo and every account, every minute.
+    func testRefusedRepoIsNotAskedForOnEveryPoll() async throws {
+        for status in [404, 403] {
+            let alice = feeds(runs: [.stub(id: 1)])
+            let bob = refusing(status)
+            let store = try makeStore(alice: alice, bob: bob)
+            store.watchlist = ["octo/typo"]
+
+            for _ in 0..<3 {
+                await loadAutomatically(store)
+            }
+
+            XCTAssertEqual(bob.recorder.feedRepos.count, 2, "status \(status)")
+            XCTAssertEqual(alice.recorder.feedRepos.count, 6)
+            XCTAssertEqual(store.visibleActionRuns.count, 1)
+        }
+    }
+
+    func testMissingRepoStaysFlaggedWithoutAsking() async throws {
+        let store = try makeStore(alice: refusing(404), bob: refusing(404))
+        store.watchlist = ["octo/typo", "octo/repo"]
+
+        for _ in 0..<3 {
+            await loadAutomatically(store)
+            XCTAssertEqual(store.watchRepoIssue("octo/typo"), .notFound)
+            XCTAssertNil(store.watchRepoIssue("octo/repo"))
+        }
+    }
+
+    /// Access can also be granted without anybody touching gbar.
+    func testRefusalExpiresAfterAnHour() async throws {
+        let bob = refusing(404)
+        let store = try makeStore(alice: refusing(404), bob: bob)
+        store.watchlist = ["octo/typo"]
+        await loadAutomatically(store)
+        let refusals = store.repoRefusals
+        XCTAssertEqual(refusals.count, 2)
+        for refusal in refusals.values {
+            XCTAssertEqual(refusal.askAgainAt.timeIntervalSinceNow, 3600, accuracy: 5)
+        }
+
+        store.repoRefusals = refusals.mapValues { .init(isNotFound: $0.isNotFound, askAgainAt: Date()) }
+        store.makeAPI = { _, token in
+            token == "bob" ? bob : FakeGitHubAPI(workflowRunsResult: [.stub(id: 1)])
+        }
+        await loadAutomatically(store)
+
+        XCTAssertEqual(bob.recorder.feedRepos.count, 4)
+        XCTAssertEqual(store.visibleActionRuns.count, 1)
+        XCTAssertNil(store.watchRepoIssue("octo/typo"), "alice can see it now")
+    }
+
+    func testRefreshButtonAsksForARefusedRepoAgain() async throws {
+        let bob = refusing(404)
+        let store = try makeStore(alice: feeds(), bob: bob)
+        store.watchlist = ["octo/typo"]
+        await loadAutomatically(store)
+
+        await load(store)
+
+        XCTAssertEqual(bob.recorder.feedRepos.count, 4)
+    }
+
+    /// Taking a repo out and putting it back in is how to say "look again".
+    func testAddingARepoAgainAsksForItAgain() async throws {
+        let bob = refusing(404)
+        let store = try makeStore(alice: feeds(), bob: bob)
+        store.watchlist = ["octo/typo"]
+        await loadAutomatically(store)
+
+        store.deleteWatchRepo(at: [0])
+        store.addWatchRepo("Octo/Typo")
+        store.deleteWatchRepo(at: [0])
+        store.addWatchRepo("octo/typo")
+        await loadAutomatically(store)
+
+        XCTAssertEqual(bob.recorder.feedRepos.count, 4)
+    }
+
+    /// A token may read releases but not Actions. That repo is no lost cause.
+    func testHalfRefusedRepoIsStillAskedFor() async throws {
+        var bob = feeds(releases: [.stub(id: 10)])
+        bob.workflowRunsError = GitHubClient.ClientError.http(403)
+        let store = try makeStore(alice: feeds(), bob: bob)
+        store.watchlist = ["octo/repo"]
+
+        await loadAutomatically(store)
+        await loadAutomatically(store)
+
+        XCTAssertEqual(bob.recorder.feedRepos.count, 4)
+        XCTAssertEqual(store.visibleReleases.count, 1)
+    }
+
+    /// The poll loop calls `refresh()` itself. It must not pass for the button.
+    func testPollLoopLeavesRefusedReposAlone() async throws {
+        let bob = refusing(404)
+        let store = try makeStore(alice: feeds(), bob: bob)
+        store.watchlist = ["octo/typo"]
+        store.sleep = { _ in
+            await store.awaitRepoFeedsHydration()
+            if bob.recorder.searchCount >= 3 * SearchQuery.defaults.count { await store.stopPolling() }
+        }
+
+        store.pollInterval = PollInterval.m1.rawValue
+        await store.pollTask?.value
+
+        XCTAssertEqual(bob.recorder.feedRepos.count, 2)
+    }
 }

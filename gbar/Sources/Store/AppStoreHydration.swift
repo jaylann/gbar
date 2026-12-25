@@ -31,10 +31,12 @@ extension AppStore {
     struct HydrationMark {
         /// The search `updated_at` we hydrated against. GitHub bumps it on a push/comment/label/
         /// review, so an equal value means the gate we derived (and the reviews behind it) are
-        /// still current — the detail+reviews refetch can be skipped.
+        /// still current — the detail+reviews refetch can be skipped. `.distantPast`, which no PR
+        /// has, when that can't be said and only the head is known.
         let updatedAt: Date
         /// The head (sha + ref) we hydrated. Lets an unchanged poll re-read check-runs against the
-        /// same commit without re-fetching the detail (CI can still flip on a re-run).
+        /// same commit without re-fetching the detail (CI can still flip on a re-run). A merge is
+        /// pinned to it, so it has to be there for as long as the gate that offers Merge is.
         let head: PullRequestDetail.Head
     }
 
@@ -110,6 +112,11 @@ extension AppStore {
         guard issueSeq > (prGateSeq[key] ?? .min) else { return prGates[key] }
         prGates[key] = gate
         prGateSeq[key] = issueSeq
+        // Merge is pinned to the commit of the last hydration. If there was none, this gate is what
+        // offers it, so the pin is the commit it was read from.
+        if prHydrationMark[key] == nil, let head = state?.head {
+            prHydrationMark[key] = HydrationMark(updatedAt: .distantPast, head: head)
+        }
         return gate
     }
 
@@ -272,41 +279,29 @@ extension AppStore {
     /// the same `deriveGate`/`ciRollup` logic the REST path uses, and fold the results via the shared
     /// publish path. Returns the PRs that still need REST hydration — those on an account whose batch
     /// threw (a GHE server missing a field, a transport error) or a PR the batch couldn't resolve
-    /// (no access). A rate-limited account gets no fallback, since REST costs up to three requests
-    /// per PR; its PRs keep the CI state they had. Each bundle's repo merge info is folded into
-    /// `repoMergeInfo` so a later gate-only `refreshPRState` after an approval still finds it. Stale
-    /// runs (a superseded generation) bail.
+    /// (no access). Not among them are the PRs of an account that has to wait (see `fetchBatch`),
+    /// which keep the CI state they had. Each bundle's repo merge info is folded into `repoMergeInfo`
+    /// so a later gate-only `refreshPRState` after an approval still finds it. Stale runs (a
+    /// superseded generation) bail.
     private func drainBatched(prs: [PRFetch], generation: Int) async -> [PRFetch] {
         var fallback: [PRFetch] = []
         var pending = pendingHydration()
-        for (_, accountPRs) in Dictionary(grouping: prs, by: { $0.key.accountID }) {
-            guard let api = accountPRs.first?.api else { continue }
-            let refs = accountPRs.map { PRRef(repo: $0.issue.repositorySlug, number: $0.issue.number) }
+        for (accountID, accountPRs) in Dictionary(grouping: prs, by: { $0.key.accountID }) {
             // Issue-time write-clock tick per PR — assigned *before* the batch fetch (each bundle
             // carries a full gate), so a batch that observed an older gate loses to a merge-poll
             // write issued after it, matching the REST drain's per-fetch stamping (#84). Ticked on
             // the actor here since the fetch below is the only suspension point.
             let issueSeq = accountPRs.reduce(into: [PRCheckKey: Int]()) { $0[$1.key] = nextGateWriteSeq() }
-            let bundles: [PRRef: PullRequestBundle]
-            do {
-                bundles = try await api.pullRequestBatch(refs)
-            } catch let GitHubClient.ClientError.rateLimited(until) {
-                guard checksGeneration == generation else { return [] }
-                recordRateLimit(until: until)
-                continue
-            } catch {
-                // Whole-account failure → REST fallback for all of its PRs.
-                fallback.append(contentsOf: accountPRs)
-                continue
-            }
+            let batch = await fetchBatch(accountPRs, accountID: accountID, generation: generation)
             // Superseded while fetching this account's batch → drop without folding (no banners, no
             // baseline advance) and without fallback; the newer wave owns the state.
             guard checksGeneration == generation else { return [] }
+            guard let bundles = batch else { continue }
             var didFold = false
             for pr in accountPRs {
                 let ref = PRRef(repo: pr.issue.repositorySlug, number: pr.issue.number)
                 guard let bundle = bundles[ref] else {
-                    fallback.append(pr) // node absent (no access) → try REST for this one
+                    fallback.append(pr) // no access, or no usable batch at all → try REST for this one
                     continue
                 }
                 if let mergeInfo = bundle.mergeInfo {
@@ -326,6 +321,36 @@ extension AppStore {
             if didFold { publishChecks(pending, generation: generation) }
         }
         return fallback
+    }
+
+    /// One account's batch, with a PR missing from it if REST has to be asked instead: all of them
+    /// when the batch as a whole failed. nil when the account has to wait and REST is no way out.
+    /// - GraphQL has a budget of its own. While that is spent the account's CI loading pauses, and
+    ///   nothing else does. REST would take up to three requests per PR from the other budget.
+    /// - Any other limit counts for everything (see `recordRateLimit`).
+    private func fetchBatch(
+        _ prs: [PRFetch],
+        accountID: Account.ID,
+        generation: Int
+    ) async
+    -> [PRRef: PullRequestBundle]? {
+        guard let api = prs.first?.api, graphQLPausedUntil[accountID].map({ $0 <= Date() }) ?? true else { return nil }
+        do {
+            return try await api.pullRequestBatch(prs.map {
+                PRRef(repo: $0.issue.repositorySlug, number: $0.issue.number)
+            })
+        } catch let spent as GitHubGraphQL.BudgetSpent {
+            guard checksGeneration == generation else { return nil }
+            let end = spent.until ?? Date().addingTimeInterval(Self.defaultBackOff)
+            graphQLPausedUntil[accountID] = end
+            Log.network.info("graphql budget spent, ci pauses until \(end, privacy: .public)")
+            return nil
+        } catch let GitHubClient.ClientError.rateLimited(until) {
+            if checksGeneration == generation { recordRateLimit(until: until) }
+            return nil
+        } catch {
+            return [:]
+        }
     }
 
     /// Run the capped-concurrency detail+check-runs fetch for `prs`, folding each result into
@@ -462,14 +487,13 @@ extension AppStore {
         pending.checks[key] = state.checks
         // Only a fetched detail has the numbers; until the next one the last ones hold.
         if let diff = state.diff { pending.diffs[key] = diff }
-        // Record the reuse hint only on a real hydration (a gate and head came back) with a known
-        // `updated_at`; a failed detail fetch (nil gate/head) clears any mark so it's fully retried.
-        // On a checks-only refresh the gate/head are the carried-over cached ones, so the mark just
-        // renews unchanged.
-        if state.gate != nil, let head = state.head, let updated = pr.issue.updatedAt {
-            pending.marks[key] = HydrationMark(updatedAt: updated, head: head)
-        } else {
-            pending.marks[key] = nil
+        // The mark counts as a reuse hint only after a real hydration (a head came back, and with it
+        // a gate) with a known `updated_at`. A failed detail fetch is fully retried, but keeps the
+        // head it had, because the live gate stays as well. On a checks-only refresh the gate/head
+        // are the carried-over cached ones, so the mark just renews unchanged.
+        if let head = state.head ?? pending.marks[key]?.head {
+            let hydratedAt = state.head == nil ? nil : pr.issue.updatedAt
+            pending.marks[key] = HydrationMark(updatedAt: hydratedAt ?? .distantPast, head: head)
         }
     }
 
@@ -477,7 +501,8 @@ extension AppStore {
     /// unless a newer wave has superseded this one. The marks are view-invisible but published here
     /// too so they stay consistent with the gates/checks they describe.
     ///
-    /// Checks and marks are reassigned wholesale from the batch, but **gates merge by issue-time
+    /// Checks are reassigned wholesale from the batch, and so are marks, except for one that
+    /// `refreshPRState` set meanwhile for a PR the batch knows nothing about. **Gates merge by issue-time
     /// recency** onto the live map: only keys this wave *freshly* re-fetched (`freshGateSeq`)
     /// overwrite the live gate, and only when their issue tick beats the live `prGateSeq`. This
     /// keeps a merge-readiness poll's write that read newer state from being clobbered by a wave
@@ -498,6 +523,6 @@ extension AppStore {
         prGateSeq = seqs
         prChecks = pending.checks
         prDiffStats = pending.diffs
-        prHydrationMark = pending.marks
+        prHydrationMark.merge(pending.marks) { _, hydrated in hydrated }
     }
 }

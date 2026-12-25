@@ -318,11 +318,15 @@ struct GitHubNotification: Decodable, Identifiable {
         let title: String
         let type: String
         let url: String?
+        /// The API URL of the newest comment, or of the subject itself while there is none. Editing
+        /// a comment moves the thread's `updated_at` but not this.
+        let latestCommentURL: String?
 
         enum CodingKeys: String, CodingKey {
             case title
             case type
             case url
+            case latestCommentURL = "latest_comment_url"
         }
     }
 

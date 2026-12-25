@@ -26,13 +26,22 @@ extension AppStore {
                 if load.failures.endsLoad { return load }
             }
         }
-        await loadInbox(into: &load, using: api)
+        // Without a single saved query there is no search to go by, so the token gets the benefit of
+        // the doubt.
+        let isTokenAccepted = !load.sections.isEmpty || !queries.contains(where: \.isRunnable)
+        await loadInbox(into: &load, using: api, isTokenAccepted: isTokenAccepted)
         if load.failures.endsLoad { return load }
         await loadStarred(into: &load, using: api)
         return load
     }
 
-    private nonisolated static func loadInbox(into load: inout AccountLoad, using api: GitHubAPI) async {
+    /// `isTokenAccepted` says that this token gets answers elsewhere. Only then is a 403 about the
+    /// inbox. An IP allow list or a suspended user gets one for everything.
+    private nonisolated static func loadInbox(
+        into load: inout AccountLoad,
+        using api: GitHubAPI,
+        isTokenAccepted: Bool
+    ) async {
         let startedAt = Date()
         do {
             load.notifications = try await api.notifications()
@@ -40,7 +49,7 @@ extension AppStore {
             load.notificationsFetchedAt = startedAt
         } catch {
             logFailure("notifications", account: load.account, error: error)
-            if case .http(403) = error as? GitHubClient.ClientError {
+            if isTokenAccepted, case .http(403) = error as? GitHubClient.ClientError {
                 // Not a failed refresh: this token can't read notifications and won't on the next
                 // poll either. The Inbox tab says so; everything else about the account works.
                 load.inboxForbidden = true

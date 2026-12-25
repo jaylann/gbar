@@ -73,11 +73,15 @@ final class AppStore {
     @ObservationIgnored
     var prGateSeq: [PRCheckKey: Int] = [:]
     /// What each PR looked like at its last successful hydration — the `updated_at` we hydrated
-    /// against and whether its CI had settled. Lets the next wave skip the detail/reviews/check-runs
-    /// refetch for a PR that hasn't changed (see `canSkipHydration`). Never read from a view, so
-    /// it's `@ObservationIgnored` — it's a request-saving cache, not display state.
+    /// against and the head commit. Lets the next wave skip the detail/reviews refetch for a PR that
+    /// hasn't changed (see `reusableMark(for:)`), and pins a merge to the commit its gate is about.
+    /// Never read from a view, so it's `@ObservationIgnored`.
     @ObservationIgnored
     var prHydrationMark: [PRCheckKey: HydrationMark] = [:]
+    /// Until when each account's CI loading pauses because its GraphQL budget is spent (see
+    /// `fetchBatch`). That is a budget of its own, so `rateLimitedUntil` has nothing to do with it.
+    @ObservationIgnored
+    var graphQLPausedUntil: [Account.ID: Date] = [:]
     /// Cache of the viewer's merge signals per repo (push access + allowed strategies), keyed
     /// `"\(accountID)\n\(slug)"`. Filled lazily during hydration so we don't refetch
     /// `GET /repos/{repo}` every poll; a repo's permissions/settings rarely change within a
@@ -96,9 +100,13 @@ final class AppStore {
     /// Recent releases across the watched repos, kept like `actionRuns` and written by the same
     /// wave; views read `visibleReleases`.
     var releases: [AccountRelease] = []
-    /// Watched repos (lowercased slugs) that no account could find in the last wave. Views read
+    /// Watched repos (lowercased slugs) that no account could find as of the last wave. Views read
     /// `watchRepoIssue(_:)`.
     var missingWatchRepos: Set<String> = []
+    /// Which watched repos an account turned out not to see, so that not every poll asks again (see
+    /// `RepoRefusal`).
+    @ObservationIgnored
+    var repoRefusals: [RepoKey: RepoRefusal] = [:]
     /// Bumped on every repo-feeds wave (and on account add/remove/sign-out) so a slow in-flight
     /// wave can detect it's stale and drop its writes — mirrors `checksGeneration`.
     var repoFeedsGeneration = 0
@@ -343,13 +351,14 @@ final class AppStore {
     /// - `sectionBaselines`: what each saved query last answered, and to which search text. Per
     ///   query so a single failed section can be preserved independently of its siblings. No entry
     ///   (or another text) means the next answer is the first, which seeds silently.
-    /// - `inboxThresholds`: the newest thread activity seen in each inbox. No entry means not seeded.
+    /// - `inboxBaselines`: the newest thread activity seen in each inbox, and which threads were
+    ///   unread. No entry means not seeded.
     /// - `checkBaselines`: last observed CI status per `(account, PR)`, and for which commit.
     /// - `lastSectionPollDate`: when the last *successful* section poll ran. Gates the section
     ///   recency filter — after a gap longer than the recency window (sleep/outage/polling off)
     ///   the filter is skipped so a genuinely-new item isn't dropped just for predating the gap.
     var sectionBaselines: [SectionKey: SectionBaseline] = [:]
-    var inboxThresholds: [Account.ID: Date] = [:]
+    var inboxBaselines: [Account.ID: NotificationDiff.InboxBaseline] = [:]
     var checkBaselines: [PRCheckKey: NotificationDiff.CheckBaseline] = [:]
     var lastSectionPollDate: Date?
 
@@ -493,7 +502,11 @@ extension AppStore {
     /// in-flight run was built from a now-stale snapshot of (e.g. `reconnect` after storing a
     /// fresh token). Force supersedes the in-flight run — cancels it and starts a fresh one —
     /// rather than coalescing onto a result computed from the old token.
-    func refresh(force: Bool = false) async {
+    ///
+    /// Without `isAutomatic` the user asked for this, with the refresh button or by signing in. Then
+    /// it also looks again for the watched repos an account couldn't see so far.
+    func refresh(force: Bool = false, isAutomatic: Bool = false) async {
+        if !isAutomatic { repoRefusals = [:] }
         if let existing = refreshTask {
             // Force supersedes the stale run (cancel + let it unwind — it drops its writes on
             // `Task.isCancelled`); otherwise coalesce onto it and return.
@@ -631,6 +644,7 @@ extension AppStore {
         do {
             try await api.markNotificationRead(threadID: item.notification.id)
             notifications.removeAll { $0.id == item.id }
+            forgetUnread([item])
             lastErrorMessage = nil
         } catch {
             // A dead token here means the same thing as on a quick action — flag the account
@@ -644,11 +658,16 @@ extension AppStore {
         }
     }
 
-    /// Drop every loaded notification belonging to `accountID` — the mutating half of the bulk
-    /// mark-read flow, kept here because `notifications` has a `private(set)` setter scoped to
-    /// this file.
-    func dropNotifications(forAccount accountID: Account.ID) {
-        notifications.removeAll { $0.account.id == accountID }
+    /// Drop the threads that a bulk mark-read covered, unless one has been touched since it was
+    /// `listed`: GitHub keeps that one unread. Kept here because `notifications` has a
+    /// `private(set)` setter scoped to this file.
+    func dropNotifications(_ listed: [AccountNotification]) {
+        let versions = Dictionary(listed.map { ($0.id, $0.notification.updatedAt) }) { first, _ in first }
+        func isRead(_ thread: AccountNotification) -> Bool {
+            versions[thread.id] == thread.notification.updatedAt
+        }
+        forgetUnread(notifications.filter(isRead))
+        notifications.removeAll(where: isRead)
     }
 
     /// Drop an item (by composite id) from every loaded section — optimistic UI after a merge.
@@ -677,6 +696,7 @@ extension AppStore {
         account.oauthClientID = oauthClientID
         try storeToken(token, account.keychainKey)
         // Re-adding an existing login (e.g. reconnect) replaces the stale metadata in place.
+        forgetAccountReplaced(by: account)
         accounts.removeAll { $0.id == account.id }
         accounts.append(account)
         persistAccounts()
@@ -710,13 +730,32 @@ extension AppStore {
         persistAccounts()
         if accountFilter == id { accountFilter = nil }
         forgetExpiry(of: id)
+        forgetLoadedData(of: id)
+        if accounts.isEmpty {
+            resetSignedOutState()
+        } else {
+            startPolling()
+        }
+    }
+
+    /// `account` is about to take the place of the one with its id. An id is only a login, so on
+    /// another host that is somebody else. Nothing of theirs may stay: a click on one of their rows
+    /// would send the new account's token to the old host.
+    private func forgetAccountReplaced(by account: Account) {
+        guard accounts.contains(where: { $0.id == account.id && !$0.isSameIdentity(as: account) }) else { return }
+        forgetLoadedData(of: account.id)
+    }
+
+    /// Drop everything loaded for one account and stop what is still loading. Its notification
+    /// baselines go as well, so if it is added again it re-seeds silently.
+    private func forgetLoadedData(of id: Account.ID) {
         checksTask?.cancel()
         checksGeneration += 1
         repoFeedsTask?.cancel()
         repoFeedsGeneration += 1
         // A post-approve merge-readiness poll captured an `AccountItem` and API client that may
-        // belong to the account being removed; cancel it so it stops polling with (and holding)
-        // removed-account state. It nils itself only on normal completion, so nil it here.
+        // belong to this account; cancel it so it stops polling with (and holding) its state. It
+        // nils itself only on normal completion, so nil it here.
         mergeReadinessTask?.cancel()
         mergeReadinessTask = nil
         sections = sections.map { section in section.filteringItems { $0.account.id != id } }
@@ -724,19 +763,15 @@ extension AppStore {
         prChecks = prChecks.filter { $0.key.accountID != id }
         prGates = prGates.filter { $0.key.accountID != id }
         prGateSeq = prGateSeq.filter { $0.key.accountID != id }
+        prHydrationMark = prHydrationMark.filter { $0.key.accountID != id }
         prDiffStats = prDiffStats.filter { $0.key.accountID != id }
+        graphQLPausedUntil[id] = nil
         repoMergeInfo = repoMergeInfo.filter { !$0.key.hasPrefix("\(id)\n") }
         starredByAccount[id] = nil
         actionRuns.removeAll { $0.account.id == id }
         releases.removeAll { $0.account.id == id }
-        if accounts.isEmpty {
-            resetSignedOutState()
-        } else {
-            // Drop just this account's notification baselines so re-adding it re-seeds silently
-            // and the sets don't leak entries for a removed account.
-            pruneNotificationBaselines(accountID: id)
-            startPolling()
-        }
+        repoRefusals = repoRefusals.filter { $0.key.accountID != id }
+        pruneNotificationBaselines(accountID: id)
     }
 
     /// Sign out of every account at once.
@@ -777,11 +812,13 @@ extension AppStore {
         prGateSeq = [:]
         prHydrationMark = [:]
         prDiffStats = [:]
+        graphQLPausedUntil = [:]
         repoMergeInfo = [:]
         starredByAccount = [:]
         actionRuns = []
         releases = []
         missingWatchRepos = []
+        repoRefusals = [:]
         hasLoadedRepoFeeds = false
         hasLoaded = false
         expiredAccountIDs = []
@@ -821,6 +858,7 @@ extension AppStore {
             let user = try await api.currentUser()
             let account = Account(login: user.login, avatarURL: user.avatarURL, kind: .oauth, apiBaseURL: apiBaseURL)
             try storeToken(token, account.keychainKey)
+            forgetAccountReplaced(by: account)
             accounts.removeAll { $0.id == account.id }
             accounts.append(account)
             persistAccounts()

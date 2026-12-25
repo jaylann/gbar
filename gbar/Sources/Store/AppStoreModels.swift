@@ -136,6 +136,9 @@ struct SectionBaseline {
     let query: String
     /// `NotificationDiff.sectionItemKey` of each item.
     let itemKeys: Set<String>
+    /// False after a single incomplete answer. What that one left out isn't new, so it takes a
+    /// second answer before anything counts as such.
+    let isSeeded: Bool
 }
 
 /// The result of loading one account's sections + inbox, gathered off the main actor and

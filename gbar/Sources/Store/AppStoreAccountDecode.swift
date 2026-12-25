@@ -14,8 +14,21 @@ extension AppStore {
     /// Decode the persisted saved queries, just as leniently: one bad entry must not cost the user
     /// the others. An empty list is a choice and stays empty. If nothing of a list could be read,
     /// the defaults take over, so the menu isn't left without a single section.
+    ///
+    /// Up to v0.6.0 a query ran without a title, and now it doesn't. A stored one gets its search as
+    /// the title, so that an update doesn't take its section out of the menu.
     static func decodeSavedQueries(from data: Data) -> [SearchQuery.Section] {
-        decodeLeniently([SearchQuery.Section].self, from: data, what: "saved queries") ?? SearchQuery.defaults
+        guard let sections = decodeLeniently([SearchQuery.Section].self, from: data, what: "saved queries") else {
+            return SearchQuery.defaults
+        }
+        return sections.map { section in
+            let search = section.query.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isUntitled = section.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            guard isUntitled, !search.isEmpty else { return section }
+            var titled = section
+            titled.title = search
+            return titled
+        }
     }
 
     /// Decode an array element by element, skipping any malformed one (e.g. a field a newer build

@@ -9,9 +9,9 @@ extension GitHubGraphQL {
     /// the ref. Per-node nulls (a repo/PR the viewer can't see, or a repo you lost access to) are
     /// tolerated — that ref is simply absent, exactly like a failed REST fetch. Throws
     /// `GitHubClient.ClientError.graphQL` only when the whole response is unusable (top-level
-    /// `errors` with no `data`), so the caller can fall back to REST — or `.rateLimited`, when that
-    /// is what the errors say, so it doesn't. `rateLimitReset` is when the response's headers say a
-    /// limit would end.
+    /// `errors` with no `data`), so the caller can fall back to REST — or `BudgetSpent` or
+    /// `.rateLimited`, when that is what the errors say, so it doesn't. `rateLimitReset` is when the
+    /// response's headers say a limit would end.
     static func decodeBatch(
         _ data: Data,
         for refs: [PRRef],
@@ -19,11 +19,13 @@ extension GitHubGraphQL {
     ) throws
     -> [PRRef: PullRequestBundle] {
         let response = try decoder.decode(Response.self, from: data)
-        if response.errors?.contains(where: \.isRateLimit) == true {
+        let errors = response.errors ?? []
+        if errors.contains(where: \.isSecondaryLimit) {
             throw GitHubClient.ClientError.rateLimited(until: rateLimitReset)
         }
+        if errors.contains(where: \.isBudgetSpent) { throw BudgetSpent(until: rateLimitReset) }
         guard let repos = response.data?.repos else {
-            let message = response.errors?.first?.message ?? "GraphQL response carried no data"
+            let message = errors.first?.message ?? "GraphQL response carried no data"
             throw GitHubClient.ClientError.graphQL(message)
         }
         var result: [PRRef: PullRequestBundle] = [:]
@@ -32,6 +34,13 @@ extension GitHubGraphQL {
             result[ref] = pr.bundle(repo: repo)
         }
         return result
+    }
+
+    /// The account's hourly GraphQL budget is used up. It is separate from the one REST runs on, so
+    /// this is no reason to stop anything else, unlike `ClientError.rateLimited`. `until` is when it
+    /// refills, nil when GitHub didn't say.
+    struct BudgetSpent: Error, Equatable {
+        let until: Date?
     }
 
     /// A GraphQL DateTime decoder mirroring `GitHubClient`'s tolerant ISO8601 handling (accepts
@@ -66,11 +75,14 @@ extension GitHubGraphQL {
         let type: String?
         let message: String
 
-        /// GraphQL reports a spent budget as HTTP 200 with a typed error (both spellings are in
-        /// use), and a secondary limit by its message alone.
-        var isRateLimit: Bool {
+        /// GraphQL reports a spent budget as HTTP 200 with a typed error. Both spellings are in use.
+        var isBudgetSpent: Bool {
             type == "RATE_LIMITED" || type == "RATE_LIMIT"
-                || message.localizedCaseInsensitiveContains("secondary rate limit")
+        }
+
+        /// The secondary limit, which covers requests of every kind, is known by its message alone.
+        var isSecondaryLimit: Bool {
+            message.localizedCaseInsensitiveContains("secondary rate limit")
         }
     }
 

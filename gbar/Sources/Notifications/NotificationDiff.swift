@@ -11,16 +11,37 @@ import Foundation
 enum NotificationDiff {
     // MARK: - Inbox
 
-    /// The threads worth a banner: unread, and touched after `threshold`, the newest activity seen
-    /// at the last look. Going by time rather than by which threads were listed before matters at
-    /// both ends of the list. An old thread that moves up onto the page because a newer one was read
-    /// is no news, and a reply to a thread that was just marked read is.
-    static func newNotifications(
-        after threshold: Date,
-        in threads: [GitHubNotification]
-    )
-    -> [GitHubNotification] {
-        threads.filter { $0.unread && $0.updatedAt > threshold }
+    /// What an inbox looked like at the last look.
+    struct InboxBaseline {
+        /// The newest activity seen. It only ever moves forward.
+        let threshold: Date
+        /// The threads that were unread, each with the latest comment it had. One that gets marked
+        /// read is taken out (see `AppStore.forgetUnread`), so that anything after that is news.
+        var unread: [GitHubNotification.ID: String?]
+    }
+
+    /// The threads worth a banner. They are unread and were touched since the last look, and:
+    /// - they weren't unread then, or
+    /// - they were, but have a new comment. Without one, somebody only edited something. Bots do that
+    ///   all the time to keep a deploy's progress or the test coverage up to date.
+    ///
+    /// The time matters because the list is a page: an old thread that moves up onto it when a newer
+    /// one is read wasn't there before either, but is no news.
+    static func newNotifications(since last: InboxBaseline, in threads: [GitHubNotification]) -> [GitHubNotification] {
+        threads.filter { thread in
+            guard thread.unread, thread.updatedAt > last.threshold else { return false }
+            guard let knownComment = last.unread[thread.id] else { return true }
+            return thread.subject.latestCommentURL != knownComment
+        }
+    }
+
+    /// The baseline to compare the next look with. An inbox that starts out empty gets the oldest
+    /// possible threshold: whatever comes first is new.
+    static func nextBaseline(previous: InboxBaseline?, threads: [GitHubNotification]) -> InboxBaseline {
+        InboxBaseline(
+            threshold: threads.map(\.updatedAt).reduce(previous?.threshold ?? .distantPast, max),
+            unread: threads.filter(\.unread).reduce(into: [:]) { $0[$1.id] = .some($1.subject.latestCommentURL) }
+        )
     }
 
     // MARK: - Sections

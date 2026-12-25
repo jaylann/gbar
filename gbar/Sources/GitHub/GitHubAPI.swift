@@ -56,7 +56,8 @@ protocol GitHubAPI: Sendable {
     /// few internally-chunked) GraphQL round-trip(s), collapsing the per-PR REST N+1. Best-effort
     /// per node: a PR the viewer can't resolve comes back absent (skipped, like a failed REST
     /// fetch). Throws on a transport/decode/whole-response GraphQL failure so the caller can fall
-    /// back to the per-PR REST path (GitHub Enterprise servers may not expose every field).
+    /// back to the per-PR REST path (GitHub Enterprise servers may not expose every field), and
+    /// `GitHubGraphQL.BudgetSpent` when it should wait instead.
     func pullRequestBatch(_ refs: [PRRef]) async throws -> [PRRef: PullRequestBundle]
     /// Fetch a repository's detail (`owner/name` slug) — used for the viewer's permissions.
     func repository(repo: String) async throws -> RepositoryInfo

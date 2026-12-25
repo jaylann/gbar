@@ -31,6 +31,16 @@ final class CallRecorder: @unchecked Sendable {
     private var _batchCount = 0
     private var _inboxCount = 0
     private var _starredCount = 0
+    private var _feedRepos: [String] = []
+
+    /// The repo of every `workflowRuns` and `releases` call, in call order.
+    var feedRepos: [String] {
+        lock.withLock { _feedRepos }
+    }
+
+    func recordFeed(repo: String) {
+        lock.withLock { _feedRepos.append(repo) }
+    }
 
     /// Total `pullRequest` calls received — lets a test assert the post-approve poll retried.
     var pullRequestCount: Int {
@@ -203,6 +213,12 @@ struct FakeGitHubAPI: GitHubAPI {
     var releasesResult: [Release] = []
     /// Repos whose runs and releases both throw, keyed by exact slug.
     var feedErrorsByRepo: [String: Error] = [:]
+    /// When set, only `workflowRuns` throws this.
+    var workflowRunsError: Error?
+    /// Run while the request is under way, so a test can change things underneath it.
+    var duringSearch: (@Sendable () async -> Void)?
+    var duringPullRequest: (@Sendable () async -> Void)?
+    var duringMarkAll: (@Sendable () async -> Void)?
 
     func currentUser() async throws -> GitHubUser {
         await duringCurrentUser?()
@@ -214,6 +230,7 @@ struct FakeGitHubAPI: GitHubAPI {
 
     func searchIssues(_ query: String) async throws -> SearchResponse {
         recorder.recordSearch()
+        await duringSearch?()
         if let error = errorsByQuery[query] ?? error {
             throw error
         }
@@ -224,6 +241,7 @@ struct FakeGitHubAPI: GitHubAPI {
     /// succeeding, so neither endpoint throws unless its own error is set.
     func pullRequest(repo _: String, number _: Int) async throws -> PullRequestDetail {
         let queued = recorder.nextPullRequest()
+        await duringPullRequest?()
         if let pullRequestError { throw pullRequestError }
         return queued ?? pullRequestResult
     }
@@ -293,6 +311,7 @@ struct FakeGitHubAPI: GitHubAPI {
     /// store's failure path (items retained, error surfaced) is testable.
     func markAllNotificationsRead(lastReadAt: Date) async throws {
         recorder.recordMarkAll(lastReadAt: lastReadAt)
+        await duringMarkAll?()
         if let error { throw error }
         if let actionError { throw actionError }
     }
@@ -314,13 +333,15 @@ struct FakeGitHubAPI: GitHubAPI {
     }
 
     func workflowRuns(repo: String) async throws -> [WorkflowRun] {
-        if let error = feedErrorsByRepo[repo] ?? error {
+        recorder.recordFeed(repo: repo)
+        if let error = feedErrorsByRepo[repo] ?? workflowRunsError ?? error {
             throw error
         }
         return workflowRunsByRepo[repo] ?? workflowRunsResult
     }
 
     func releases(repo: String) async throws -> [Release] {
+        recorder.recordFeed(repo: repo)
         if let error = feedErrorsByRepo[repo] ?? error {
             throw error
         }
@@ -515,10 +536,12 @@ extension GitHubNotification {
         repo: String = "octo/repo",
         title: String = "Stub notification",
         subjectURL: String? = "https://api.github.com/repos/octo/repo/pulls/1",
+        latestCommentURL: String? = nil,
         updatedAt: String = "2026-01-01T00:00:00Z"
     )
     -> GitHubNotification {
         let urlLine = subjectURL.map { "\"url\": \"\($0)\"" } ?? "\"url\": null"
+        let commentLine = latestCommentURL.map { "\"latest_comment_url\": \"\($0)\"" } ?? "\"latest_comment_url\": null"
         let json = """
         {
           "id": "\(id)",
@@ -528,7 +551,8 @@ extension GitHubNotification {
           "subject": {
             "title": "\(title)",
             "type": "\(type)",
-            \(urlLine)
+            \(urlLine),
+            \(commentLine)
           },
           "repository": { "full_name": "\(repo)" }
         }

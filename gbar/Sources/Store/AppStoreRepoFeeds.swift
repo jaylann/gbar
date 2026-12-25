@@ -88,6 +88,8 @@ extension AppStore {
         guard let slug = Self.normalizedSlug(raw) else { return false }
         guard !watchlist.contains(where: { $0.caseInsensitiveCompare(slug) == .orderedSame }) else { return false }
         watchlist.append(slug)
+        // Whoever puts a repo back in wants it looked for again.
+        repoRefusals = repoRefusals.filter { $0.key.repo != slug.lowercased() }
         return true
     }
 
@@ -118,7 +120,37 @@ extension AppStore {
         let account: Account
         let slug: String
         let api: GitHubAPI
+
+        var key: RepoKey {
+            RepoKey(account, repo: slug)
+        }
     }
+
+    /// One repo as one account sees it. The host is part of it, because an account id is only a login.
+    struct RepoKey: Hashable {
+        let accountID: Account.ID
+        let host: URL
+        /// The slug in lower case.
+        let repo: String
+
+        init(_ account: Account, repo: String) {
+            accountID = account.id
+            host = account.apiBaseURL
+            self.repo = repo.lowercased()
+        }
+    }
+
+    /// GitHub refused an account both feeds of a repo. With several accounts that is the normal case
+    /// for every private repo, and it cost two requests per account and repo on each poll. So it is
+    /// remembered, until `askAgainAt` or until the user wants to know: with the refresh button, or by
+    /// adding the repo again.
+    struct RepoRefusal {
+        /// Whether it was a 404 on both. A 403 says that the repo is there.
+        let isNotFound: Bool
+        let askAgainAt: Date
+    }
+
+    nonisolated static let repoRefusalLifetime: TimeInterval = 60 * 60
 
     /// How many watched repos are followed — a ceiling on the request fan-out so a long watchlist
     /// can't blow the rate limit. It counts repos: every account asks for each of them on its own
@@ -192,22 +224,23 @@ extension AppStore {
         let ref: RepoRef
         let runs: [AccountActionRun]?
         let releases: [AccountRelease]?
-        /// Neither endpoint knows the repo (404), as opposed to a repo without runs or releases.
-        let isNotFound: Bool
+        /// Set if both endpoints refused, as opposed to a repo without runs or releases.
+        let refusal: RepoRefusal?
     }
 
     /// Best-effort Actions + Releases hydration across the watched repos. Supersedes any prior
     /// wave, then fetches each repo's recent runs and releases with capped concurrency, folding
     /// the results into `actionRuns`/`releases` (sorted newest-first). Stale runs
     /// (a superseded `generation`) drop their writes. `apis` leaves out the accounts that can't be
-    /// asked right now; they keep their rows.
+    /// asked right now; they keep their rows. An account isn't asked for a repo it was just refused.
     func hydrateRepoFeeds(apis: [Account.ID: GitHubAPI]) {
         repoFeedsTask?.cancel()
         repoFeedsGeneration += 1
-        let refs = watchedRepoRefs(apis: apis)
+        let now = Date()
+        let refs = watchedRepoRefs(apis: apis).filter { repoRefusals[$0.key].map { $0.askAgainAt <= now } ?? true }
         guard !refs.isEmpty else {
-            // Nothing watched (or no usable client): publish what that leaves and mark loaded so
-            // the tabs show the "add repos" nudge rather than a perpetual skeleton.
+            // Nothing watched (or nobody to ask): publish what that leaves and mark loaded so the
+            // tabs show the "add repos" nudge rather than a perpetual skeleton.
             publishRepoFeeds([], apis: apis)
             repoFeedsTask = nil
             return
@@ -251,35 +284,34 @@ extension AppStore {
     /// account no longer connected.
     private func publishRepoFeeds(_ loads: [RepoFeedLoad], apis: [Account.ID: GitHubAPI]) {
         let watched = Set(watchlist.compactMap { Self.normalizedSlug($0)?.lowercased() })
-        func isUnanswered(_ account: Account, repo: String, failed: Set<String>) -> Bool {
+        func isUnanswered(_ account: Account, repo: String, failed: Set<RepoKey>) -> Bool {
             accounts.contains(where: account.isSameIdentity)
                 && watched.contains(repo.lowercased())
-                && (apis[account.id] == nil || failed.contains(Self.feedKey(account, repo: repo)))
+                && (apis[account.id] == nil || failed.contains(RepoKey(account, repo: repo)))
         }
-        let failedRuns = Set(loads.filter { $0.runs == nil }.map { Self.feedKey($0.ref.account, repo: $0.ref.slug) })
+        let failedRuns = Set(loads.filter { $0.runs == nil }.map(\.ref.key))
         let keptRuns = actionRuns.filter { isUnanswered($0.account, repo: $0.repo, failed: failedRuns) }
         actionRuns = (loads.flatMap { $0.runs ?? [] } + keptRuns)
             .sorted { $0.run.updatedAt > $1.run.updatedAt }
-        let failedReleases = Set(
-            loads.filter { $0.releases == nil }.map { Self.feedKey($0.ref.account, repo: $0.ref.slug) }
-        )
+        let failedReleases = Set(loads.filter { $0.releases == nil }.map(\.ref.key))
         let keptReleases = releases.filter { isUnanswered($0.account, repo: $0.repo, failed: failedReleases) }
         releases = (loads.flatMap { $0.releases ?? [] } + keptReleases)
             .sorted { $0.release.sortDate > $1.release.sortDate }
-        missingWatchRepos = missingRepos(in: loads, apis: apis)
+        for load in loads {
+            repoRefusals[load.ref.key] = load.refusal
+        }
+        missingWatchRepos = missingRepos(apis: apis)
         hasLoadedRepoFeeds = true
     }
 
-    /// The repos every account got a 404 for. None while an account is left out of the wave (it is
-    /// expired or unreachable), since that may be the one that can see them.
-    private func missingRepos(in loads: [RepoFeedLoad], apis: [Account.ID: GitHubAPI]) -> Set<String> {
+    /// The followed repos every account got a 404 for, in this wave or in one before that still
+    /// counts. None while an account is left out of the wave (it is expired or unreachable), since
+    /// that may be the one that can see them.
+    private func missingRepos(apis: [Account.ID: GitHubAPI]) -> Set<String> {
         guard accounts.allSatisfy({ apis[$0.id] != nil }) else { return [] }
-        let found = Set(loads.filter { !$0.isNotFound }.map { $0.ref.slug.lowercased() })
-        return Set(loads.map { $0.ref.slug.lowercased() }).subtracting(found)
-    }
-
-    private static func feedKey(_ account: Account, repo: String) -> String {
-        "\(account.id)\n\(repo.lowercased())"
+        return Set(followedRepos.map { $0.lowercased() }.filter { repo in
+            accounts.allSatisfy { repoRefusals[RepoKey($0, repo: repo)]?.isNotFound == true }
+        })
     }
 
     /// Fetch one repo's runs and releases concurrently, tagging each with its account + slug.
@@ -288,6 +320,13 @@ extension AppStore {
         async let runsAnswer = answer { try await ref.api.workflowRuns(repo: ref.slug) }
         async let releasesAnswer = answer { try await ref.api.releases(repo: ref.slug) }
         let (runs, releases) = await (runsAnswer, releasesAnswer)
+        var refusal: RepoRefusal?
+        if let runsRefusal = runs.refusal, let releasesRefusal = releases.refusal {
+            refusal = RepoRefusal(
+                isNotFound: runsRefusal == 404 && releasesRefusal == 404,
+                askAgainAt: Date().addingTimeInterval(repoRefusalLifetime)
+            )
+        }
         return RepoFeedLoad(
             ref: ref,
             runs: runs.rows?.map { AccountActionRun(account: ref.account, repo: ref.slug, run: $0) },
@@ -295,24 +334,23 @@ extension AppStore {
             releases: releases.rows?
                 .filter { !$0.draft }
                 .map { AccountRelease(account: ref.account, repo: ref.slug, release: $0) },
-            isNotFound: runs.isNotFound && releases.isNotFound
+            refusal: refusal
         )
     }
 
     /// The rows a feed request returned, or nil when it failed. A refusal (404, 403) is an answer:
-    /// every account asks for every watched repo, and one that can't see it just has no rows.
+    /// every account asks for every watched repo, and one that can't see it just has no rows. Then
+    /// `refusal` is the status.
     private nonisolated static func answer<Row: Sendable>(
         _ request: () async throws -> [Row]
     ) async
-    -> (rows: [Row]?, isNotFound: Bool) {
+    -> (rows: [Row]?, refusal: Int?) {
         do {
-            return try await (request(), false)
-        } catch GitHubClient.ClientError.http(404) {
-            return ([], true)
-        } catch GitHubClient.ClientError.http(403) {
-            return ([], false)
+            return try await (request(), nil)
+        } catch let GitHubClient.ClientError.http(status) where status == 404 || status == 403 {
+            return ([], status)
         } catch {
-            return (nil, false)
+            return (nil, nil)
         }
     }
 }

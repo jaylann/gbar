@@ -86,6 +86,31 @@ final class AppStoreInboxTests: XCTestCase {
         XCTAssertTrue(store.inaccessibleInboxAccounts.isEmpty)
     }
 
+    /// An IP allow list or a suspended user gets a 403 for everything. That isn't a missing scope,
+    /// and the threads we know of are still there.
+    func testRefusalOfEverythingIsAFailure() async throws {
+        let store = try makeStore(api: FakeGitHubAPI(notificationsResult: [.stub(id: "1")]))
+        await store.refresh()
+
+        store.makeAPI = { _, _ in FakeGitHubAPI(error: GitHubClient.ClientError.http(403)) }
+        await store.refresh()
+
+        XCTAssertEqual(store.notifications.map(\.notification.id), ["1"])
+        XCTAssertTrue(store.inaccessibleInboxAccounts.isEmpty)
+        XCTAssertNotNil(store.lastErrorMessage)
+    }
+
+    /// Without saved queries no search can vouch for the token. The refusal is all there is to go by.
+    func testRefusedInboxWithoutSavedQueries() async throws {
+        let store = try makeStore(api: FakeGitHubAPI(notificationsError: GitHubClient.ClientError.http(403)))
+        store.savedQueries = []
+
+        await store.refresh()
+
+        XCTAssertEqual(store.inaccessibleInboxAccounts.count, 1)
+        XCTAssertNil(store.lastErrorMessage)
+    }
+
     // MARK: - Mark all read
 
     /// The cut-off is when the inbox shown was requested, not when the button was pressed: whatever
@@ -119,5 +144,58 @@ final class AppStoreInboxTests: XCTestCase {
         await store.refresh()
 
         XCTAssertEqual(store.inboxFetchedAt["octocat"], fetchedAt)
+    }
+
+    /// GitHub leaves alone what arrived after the cut-off, so it has to stay listed here as well: a
+    /// new thread, and a newer version of one that was listed.
+    func testThreadArrivingDuringMarkAllReadStays() async throws {
+        let early = "2026-03-01T09:00:00Z"
+        let late = "2026-03-01T10:00:00Z"
+        var fake = FakeGitHubAPI(notificationsResult: [
+            .stub(id: "a", updatedAt: early),
+            .stub(id: "b", updatedAt: early),
+        ])
+        let next = FakeGitHubAPI(notificationsResult: [
+            .stub(id: "new", updatedAt: late),
+            .stub(id: "a", updatedAt: late),
+            .stub(id: "b", updatedAt: early),
+        ])
+        let store = try makeStore(api: fake)
+        fake.duringMarkAll = {
+            await MainActor.run { store.makeAPI = { _, _ in next } }
+            await store.refresh()
+        }
+        store.makeAPI = { [fake] _, _ in fake }
+        await store.refresh()
+
+        await store.markAllRead()
+
+        XCTAssertEqual(store.notifications.map(\.notification.id), ["new", "a"])
+    }
+
+    /// Accounts take their turns. What the second one gets while the first is still being marked
+    /// wasn't on screen either when the button was pressed.
+    func testMarkAllReadCoversWhatWasListedWhenItStarted() async throws {
+        let alice = try makeAccount("alice")
+        let bob = try makeAccount("bob", host: "https://ghe.example.com/api/v3")
+        let store = try makeStore(api: FakeGitHubAPI(), accounts: [alice, bob])
+        var alices = FakeGitHubAPI(notificationsResult: [.stub(id: "1")])
+        let bobs = FakeGitHubAPI(notificationsResult: [.stub(id: "2")])
+        var bobsNext = bobs
+        bobsNext.notificationsResult = [.stub(id: "new", updatedAt: "2026-03-01T09:00:00Z"), .stub(id: "2")]
+        alices.duringMarkAll = { [bobsNext] in
+            await MainActor.run {
+                store.makeAPI = { url, _ in url == bob.apiBaseURL ? bobsNext : FakeGitHubAPI() }
+            }
+            await store.refresh()
+        }
+        store.makeAPI = { [alices] url, _ in url == bob.apiBaseURL ? bobs : alices }
+        await store.refresh()
+        let shownSince = store.inboxFetchedAt[bob.id]
+
+        await store.markAllRead()
+
+        XCTAssertEqual(store.notifications.map(\.notification.id), ["new"])
+        XCTAssertEqual(bobs.recorder.markAllDates, [shownSince])
     }
 }

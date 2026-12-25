@@ -19,27 +19,25 @@ extension AppStore {
     /// account filter; ignores the transient reason/search filters (the UI hides this action
     /// while either is active). Covers everything up to the last inbox fetch, older threads beyond
     /// the page cap included; what arrived since then was never shown and stays unread. Pessimistic:
-    /// drop an account's notifications only after its PUT succeeds. The banner threshold goes by
-    /// time, not by thread, so it needs no reset and a reply still gets its banner.
+    /// drop an account's notifications only after its PUT succeeds.
     func markAllRead() async {
-        let scoped = accountFilter == nil ? accounts : accounts.filter { $0.id == accountFilter }
         var failed = false
         var expired = false
-        for account in scoped {
-            guard notifications.contains(where: { $0.account.id == account.id && $0.notification.unread }),
-                  let fetchedAt = inboxFetchedAt[account.id] else { continue }
-            guard let api = actionAPI(for: account) else {
+        for inbox in unreadInboxes() {
+            // The account may have been removed or replaced while another one had its turn.
+            guard accounts.contains(where: inbox.account.isSameIdentity) else { continue }
+            guard let api = actionAPI(for: inbox.account) else {
                 expired = true
                 continue
             }
             do {
-                try await api.markAllNotificationsRead(lastReadAt: fetchedAt)
-                dropNotifications(forAccount: account.id)
+                try await api.markAllNotificationsRead(lastReadAt: inbox.fetchedAt)
+                dropNotifications(inbox.threads)
             } catch {
                 // A 401 means this account's token is dead — flag it for reconnect, matching the
                 // per-thread mark-read and quick-action paths, instead of a generic failure.
                 if case .http(401) = error as? GitHubClient.ClientError {
-                    markSessionExpired(accountID: account.id)
+                    markSessionExpired(accountID: inbox.account.id)
                     expired = true
                 } else {
                     failed = true
@@ -56,6 +54,32 @@ extension AppStore {
                 : AuthErrorCopy.sessionExpired
         } else {
             lastErrorMessage = failed ? "Couldn't mark all notifications as read." : nil
+        }
+    }
+
+    /// One account's inbox as listed at some point, and when that list was requested.
+    private struct ListedInbox {
+        let account: Account
+        let threads: [AccountNotification]
+        let fetchedAt: Date
+    }
+
+    /// The inboxes with something to mark read, as they are on screen right now. Taken for all
+    /// accounts at once, because a poll can finish while one of them waits for its turn.
+    private func unreadInboxes() -> [ListedInbox] {
+        accounts.filter { accountFilter == nil || $0.id == accountFilter }.compactMap { account in
+            let threads = notifications.filter { $0.account.id == account.id }
+            guard threads.contains(where: \.notification.unread),
+                  let fetchedAt = inboxFetchedAt[account.id] else { return nil }
+            return ListedInbox(account: account, threads: threads, fetchedAt: fetchedAt)
+        }
+    }
+
+    /// Take threads that were just marked read out of the banner baseline: whatever happens in one
+    /// from now on is news again.
+    func forgetUnread(_ threads: [AccountNotification]) {
+        for thread in threads {
+            inboxBaselines[thread.account.id]?.unread.removeValue(forKey: thread.notification.id)
         }
     }
 
@@ -85,7 +109,9 @@ extension AppStore {
                 let previous = sectionBaselines[slice].flatMap { $0.query == query.query ? $0 : nil }
                 baselines[slice] = Self.nextBaseline(for: query, account: account, answer: answer, after: previous)
 
-                guard previous != nil else { continue } // the first answer to a question seeds silently
+                // The first answer to a question seeds silently, and so does the one after it if the
+                // first was incomplete.
+                guard previous?.isSeeded == true else { continue }
                 for issue in answer.items {
                     let itemKey = NotificationDiff.sectionItemKey(account: account, issue: issue)
                     guard knownKeys.insert(itemKey).inserted else { continue }
@@ -99,18 +125,25 @@ extension AppStore {
     }
 
     /// What to compare a section slice's next answer with. An incomplete answer says nothing about
-    /// the items it leaves out, so those stay known instead of coming back as new. It can't be the
-    /// first one either (nil: not seeded yet), or everything it missed would be.
+    /// the items it leaves out, so those stay known instead of coming back as new. For the same reason
+    /// it isn't enough to start from. Two are, because a search that is too broad never gets a
+    /// complete one, and would otherwise stay silent for good.
     private static func nextBaseline(
         for query: SearchQuery.Section,
         account: Account,
         answer: SearchResponse,
         after previous: SectionBaseline?
     )
-    -> SectionBaseline? {
+    -> SectionBaseline {
         let keys = Set(answer.items.map { NotificationDiff.sectionItemKey(account: account, issue: $0) })
-        guard answer.isIncomplete else { return SectionBaseline(query: query.query, itemKeys: keys) }
-        return previous.map { SectionBaseline(query: query.query, itemKeys: keys.union($0.itemKeys)) }
+        guard answer.isIncomplete else {
+            return SectionBaseline(query: query.query, itemKeys: keys, isSeeded: true)
+        }
+        return SectionBaseline(
+            query: query.query,
+            itemKeys: keys.union(previous?.itemKeys ?? []),
+            isSeeded: previous != nil
+        )
     }
 
     /// Emit a banner for each genuinely-new section item, applying the recency gate, and advance
@@ -143,22 +176,19 @@ extension AppStore {
 
     // MARK: - Inbox
 
-    /// Post a banner per inbox thread that had activity since the last look, then move the account's
-    /// threshold up to the newest activity seen. It only ever moves forward, and only for accounts
-    /// whose inbox fetch succeeded, so neither a failed poll nor an emptied inbox makes old threads
-    /// look new.
+    /// Post a banner per inbox thread with news since the last look, then advance the account's
+    /// baseline. Only for accounts whose inbox fetch succeeded, so a failed poll doesn't make old
+    /// threads look new.
     func notifyNewInboxItems(loads: [Account.ID: AccountLoad]) {
         var candidates: [AccountNotification] = []
 
         for account in accounts {
             guard let load = loads[account.id], load.notificationsSucceeded else { continue }
-            // `.distantPast` for an inbox that starts out empty: whatever comes first is new.
-            let newest = load.notifications.map(\.updatedAt).max() ?? .distantPast
-            let threshold = inboxThresholds[account.id]
-            inboxThresholds[account.id] = max(newest, threshold ?? .distantPast)
+            let previous = inboxBaselines[account.id]
+            inboxBaselines[account.id] = NotificationDiff.nextBaseline(previous: previous, threads: load.notifications)
 
-            guard let threshold else { continue } // first load seeds silently
-            candidates += NotificationDiff.newNotifications(after: threshold, in: load.notifications)
+            guard let previous else { continue } // first load seeds silently
+            candidates += NotificationDiff.newNotifications(since: previous, in: load.notifications)
                 .map { AccountNotification(account: account, notification: $0) }
         }
 
@@ -221,7 +251,7 @@ extension AppStore {
         inboxInaccessibleAccounts = []
         ssoLimitedAccounts = []
         sectionBaselines = [:]
-        inboxThresholds = [:]
+        inboxBaselines = [:]
         checkBaselines = [:]
         lastSectionPollDate = nil
     }
@@ -233,7 +263,7 @@ extension AppStore {
         inboxInaccessibleAccounts.remove(accountID)
         ssoLimitedAccounts.remove(accountID)
         sectionBaselines = sectionBaselines.filter { $0.key.accountID != accountID }
-        inboxThresholds[accountID] = nil
+        inboxBaselines[accountID] = nil
         checkBaselines = checkBaselines.filter { $0.key.accountID != accountID }
     }
 }

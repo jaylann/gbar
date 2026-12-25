@@ -114,6 +114,20 @@ final class AppStoreSearchResultTests: XCTestCase {
         XCTAssertEqual(spy.posts.count, 1)
     }
 
+    /// A broad search over many repos can run out of time on every poll. Waiting for a complete
+    /// answer would mean never saying a word about it.
+    func testSearchThatIsAlwaysIncompleteStillAnnounces() async throws {
+        let (store, spy) = try makeStore()
+        await poll(store, ids: [1], incomplete: true)
+        await poll(store, ids: [2], incomplete: true)
+        XCTAssertEqual(spy.posts, [], "two looks make the baseline")
+
+        await poll(store, ids: [3, 1], incomplete: true)
+
+        XCTAssertEqual(spy.posts.count, 1)
+        XCTAssertTrue(try XCTUnwrap(spy.posts.first).body.contains("#3"))
+    }
+
     /// While a search keeps timing out, rows only ever add up. They stay within what one complete
     /// answer could hold, the newest first.
     func testKeptRowsStayWithinOnePage() async throws {

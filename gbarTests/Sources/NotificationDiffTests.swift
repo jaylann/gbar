@@ -12,16 +12,34 @@ final class NotificationDiffTests: XCTestCase {
 
     func testNewNotificationsReturnsOnlyUnseenUnreadThreads() throws {
         let threshold = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-01-01T12:00:00Z"))
+        let last = NotificationDiff.InboxBaseline(threshold: threshold, unread: ["5": "comment-1", "6": nil])
+        let later = "2026-01-01T12:00:01Z"
         let threads: [GitHubNotification] = [
             .stub(id: "1", updatedAt: "2026-01-01T12:00:00Z"), // what the threshold came from
-            .stub(id: "2", updatedAt: "2026-01-01T12:00:01Z"),
+            .stub(id: "2", updatedAt: later),
             .stub(id: "3", unread: false, updatedAt: "2026-01-01T13:00:00Z"), // read — never notified
             .stub(id: "4", updatedAt: "2025-06-01T00:00:00Z"), // merely paged in
+            .stub(id: "5", latestCommentURL: "comment-1", updatedAt: later), // only edited
+            .stub(id: "6", latestCommentURL: "comment-1", updatedAt: later), // its first comment
         ]
 
-        let new = NotificationDiff.newNotifications(after: threshold, in: threads)
+        let new = NotificationDiff.newNotifications(since: last, in: threads)
 
-        XCTAssertEqual(new.map(\.id), ["2"])
+        XCTAssertEqual(new.map(\.id), ["2", "6"])
+    }
+
+    func testNextInboxBaselineHoldsOnlyWhatIsUnreadNow() throws {
+        let noon = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-01-01T12:00:00Z"))
+        let last = NotificationDiff.InboxBaseline(threshold: noon, unread: ["1": "comment-1"])
+
+        let next = NotificationDiff.nextBaseline(previous: last, threads: [
+            .stub(id: "2", latestCommentURL: "comment-2", updatedAt: "2026-01-01T11:00:00Z"),
+            .stub(id: "3", unread: false, updatedAt: "2026-01-01T10:00:00Z"),
+            .stub(id: "4", updatedAt: "2026-01-01T09:00:00Z"),
+        ])
+
+        XCTAssertEqual(next.threshold, noon, "never moves back")
+        XCTAssertEqual(next.unread, ["2": "comment-2", "4": nil])
     }
 
     // MARK: - Sections
