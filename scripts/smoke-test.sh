@@ -41,6 +41,27 @@ if [[ "$target" == *.dmg ]]; then
     app="$mount/gbar.app"
 fi
 
+# Print why the app crashed. A Release build says nothing on stderr, and on a CI runner the crash
+# report is gone with the machine. macOS writes it a few seconds after the crash. Best-effort.
+print_crash_report() {
+    local report="" query
+    for _ in $(seq 1 15); do
+        report="$(find "$HOME/Library/Logs/DiagnosticReports" -name 'gbar-*.ips' -newer "$log" 2>/dev/null | head -1)"
+        [[ -n "$report" ]] && break
+        sleep 1
+    done
+    if [[ -z "$report" ]]; then echo "no crash report found" >&2; return 0; fi
+    echo "--- crash report ---" >&2
+    # The first line is a header, the rest is one JSON object.
+    # shellcheck disable=SC2016 # jq variables, not shell ones
+    query='.usedImages as $images
+        | def frame: "  \($images[.imageIndex].name // "?")  \(.symbol // "+\(.imageOffset)")";
+        "exception: \(.exception)", "termination: \(.termination)", "info: \(.asi)",
+        "last exception:", (.lastExceptionBacktrace // [] | .[:25][] | frame),
+        "crashed thread:", (.threads[.faultingThread].frames[:30][] | frame)'
+    tail -n +2 "$report" | jq -r "$query" >&2 || head -c 6000 "$report" >&2
+}
+
 binary="$app/Contents/MacOS/gbar"
 if [[ ! -x "$binary" ]]; then
     echo "::error::app binary not found at $binary — run 'just build' first" >&2
@@ -58,6 +79,7 @@ for i in $(seq 1 "$grace_seconds"); do
         echo "::error::gbar exited after ${i}s with status ${status:-0}" >&2
         echo "--- app output ---" >&2
         cat "$log" >&2
+        print_crash_report
         exit 1
     fi
 done
