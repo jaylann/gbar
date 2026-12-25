@@ -25,18 +25,23 @@ enum MenuTab: String, CaseIterable {
 /// top-level tabs on the left, a search toggle, refresh, and a Settings gear on
 /// the right — with a search field that slides in on demand and PR filter chips on the PRs tab.
 /// Below it, the active tab's sections (or its own first-load skeleton / caught-up / error
-/// state). Sign-in prompt when signed out.
+/// state), and a status strip along the bottom when something is wrong. Sign-in prompt when
+/// signed out. The keyboard side is in `MenuKeyboard.swift`.
 struct MenuContentView: View {
     @Bindable var store: AppStore
-    /// Opens the Settings scene. Injected by `StatusItemController` because this view is hosted
-    /// in an `NSPopover` (outside the SwiftUI scene graph), where `\.openSettings` isn't wired.
+    /// Opens the Settings window. Injected by `StatusItemController` because this view is hosted
+    /// in an `NSPopover` (outside the SwiftUI scene graph), where `\.openWindow` isn't wired.
     let openSettings: () -> Void
-    @Environment(\.openURL) private var openURL
+    /// Closes the popover, which only its owner can do. For Esc.
+    var closeMenu: () -> Void = {}
+    /// Brings the key presses while the popover is open.
+    var keys = MenuKeyMonitor()
+    @Environment(\.openURL) var openURL
     /// Non-private so the animation helpers in `MenuAnimations.swift` can read it.
     @Environment(\.accessibilityReduceMotion) var reduceMotion
 
-    @AppStorage("gbar.menu.selectedTab") private var selectedTabRaw = MenuTab.prs.rawValue
-    @State private var searchText = ""
+    @AppStorage("gbar.menu.selectedTab") var selectedTabRaw = MenuTab.prs.rawValue
+    @State var searchText = ""
     @State private var searchActive = false
     /// Filter state is `internal` (not `private`) so the chip UI in `MenuFilters.swift` can bind
     /// to it: `prFilter`/`inboxReason` are radio state, `starredOnly` the cross-tab toggle.
@@ -44,52 +49,59 @@ struct MenuContentView: View {
     /// Cross-tab toggle: narrow the active tab to rows on repos the viewer has starred.
     @State var starredOnly = false
     @State var inboxReason: InboxReason = .all
-    @FocusState private var searchFocused: Bool
-    /// Direction the last tab switch travelled, so the content transition slides the incoming
-    /// tab in from the correct side. Set in `tabSelection`'s setter (see `animatedTabContent`
-    /// in `MenuAnimations.swift`). Non-private so that extension can read it.
-    @State var tabForward = true
+    @FocusState var searchFocused: Bool
+    /// The row ↑/↓ have moved to. Hovering another row doesn't change it.
+    @State var selection: MenuRowID?
+    @State var rowControls = OpenRowControls()
+    /// Rows kept listed while an action on them runs, so they can leave with an animation.
+    /// Non-private because `holdingRows` in `MenuAnimations.swift` manages it. Must stay a value
+    /// in `@State`: that is what ties a row's removal to the `withAnimation` releasing it.
+    @State var heldRows = HeldRows()
+    /// How much of the list's end the status strip covers.
+    @State private var stripHeight: CGFloat = 0
 
     var selectedTab: MenuTab {
         MenuTab(rawValue: selectedTabRaw) ?? .prs
     }
 
     private var tabSelection: Binding<MenuTab> {
-        Binding(
-            get: { MenuTab(rawValue: selectedTabRaw) ?? .prs },
-            // Record travel direction *before* the write so the content transition (driven off
-            // `selectedTab` in `animatedTabContent`) reads the right side. The `@AppStorage`
-            // re-render lands after this `@State` write settles, so `tabForward` is ready.
-            set: { newTab in
-                let all = MenuTab.allCases
-                if let old = all.firstIndex(of: selectedTab), let new = all.firstIndex(of: newTab) {
-                    tabForward = new >= old
-                }
-                selectedTabRaw = newTab.rawValue
-            }
-        )
+        Binding(get: { selectedTab }, set: { selectedTabRaw = $0.rawValue })
     }
 
     var body: some View {
+        withKeyboard(panel)
+            .onChange(of: showsFilters) { _, shows in
+                // The search field unmounts when the list transiently empties (e.g. after mark-all-read
+                // or before feeds finish loading). Reset the query so it doesn't reappear pre-populated
+                // and silently filtering once data returns.
+                if !shows {
+                    searchActive = false
+                    searchText = ""
+                }
+            }
+    }
+
+    private var panel: some View {
         PopoverContainer(width: Theme.Layout.popoverWidth, maxHeight: Theme.Layout.popoverMaxHeight) {
             VStack(alignment: .leading, spacing: 0) {
                 if store.isSignedIn {
                     header
                     // Search/filters only make sense over a loaded, filterable list — keep them
                     // off the loading skeleton, the auth-expired prompt, and the empty store.
-                    if showsFilters, searchActive {
+                    if isSearching {
                         searchRow
                     }
                     if showsFilters {
                         // Cross-fade the tab-specific chips when the tab changes (the chips
                         // themselves carry `.transition(.opacity)`), so they don't pop in.
                         chipsRow
-                            .animation(Motion.respecting(reduceMotion, Motion.spring), value: selectedTab)
+                            .animation(Motion.moving(reduceMotion, Motion.spring), value: selectedTab)
                     }
                     Divider()
                     animatedTabContent
+                        .overlay(alignment: .bottom) { statusStrip }
                 } else {
-                    SignInPromptView { openSettingsWindow() }
+                    SignInPromptView(openSettings: openSettings)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
@@ -97,24 +109,12 @@ struct MenuContentView: View {
             // tall; the sign-in prompt sizes to its content (`maxHeight` on the container caps both).
             .frame(minHeight: store.isSignedIn ? Theme.Layout.popoverMinHeight : nil)
         }
-        // `refresh()` is single-flight, so opening the menu while the background poll loop is
-        // mid-fetch coalesces onto that run instead of overlapping it (see AppStore.refresh, #10).
-        .task { if store.isSignedIn { await store.refresh() } }
-        // The search field unmounts when the list transiently empties (e.g. after mark-all-read or
-        // before feeds finish loading). Reset the query so it doesn't reappear pre-populated and
-        // silently filtering once data returns.
-        .onChange(of: showsFilters) { _, shows in
-            if !shows {
-                searchActive = false
-                searchText = ""
-            }
-        }
     }
 
     // MARK: Top bar
 
     private var header: some View {
-        HStack(spacing: Theme.Spacing.sm) {
+        HStack(spacing: 0) {
             InlineTabBar(tabs: tabItems, selection: tabSelection)
             Spacer(minLength: Theme.Spacing.sm)
             // Nudge the action icons up so their centers meet the tab labels: the tab bar
@@ -124,7 +124,7 @@ struct MenuContentView: View {
                 if store.accounts.count > 1 {
                     accountFilterMenu
                 }
-                Button { toggleSearch() } label: {
+                Button { searchActive ? closeSearch() : openSearch() } label: {
                     Image(systemName: searchActive ? "xmark" : "magnifyingglass")
                 }
                 .buttonStyle(GBButtonStyle(variant: .icon))
@@ -138,7 +138,7 @@ struct MenuContentView: View {
                 .buttonStyle(GBButtonStyle(variant: .icon, isLoading: store.isRefreshing))
                 .disabled(store.isRefreshing || !store.isSignedIn)
                 .gbTooltip("Refresh", edge: .bottom)
-                Button { openSettingsWindow() } label: {
+                Button(action: openSettings) {
                     Image(systemName: "gearshape")
                 }
                 .buttonStyle(GBButtonStyle(variant: .icon))
@@ -177,7 +177,10 @@ struct MenuContentView: View {
                 Image(systemName: "person.2")
             }
         }
-        .menuStyle(.borderlessButton)
+        // Not `.borderlessButton`: it reduces the label to its text and image, which left the bare
+        // initial of the avatar (white on white in light mode).
+        .menuStyle(.button)
+        .buttonStyle(GBButtonStyle(variant: .icon))
         .menuIndicator(.hidden)
         .fixedSize()
         .gbTooltip("Filter by account", edge: .bottom)
@@ -194,34 +197,31 @@ struct MenuContentView: View {
         SearchField(placeholder: searchPlaceholder, text: $searchText, focus: $searchFocused)
             .padding(.horizontal, Theme.Spacing.md)
             .padding(.bottom, Theme.Spacing.sm)
-            // Slide down from under the top bar so the field reads as "moving in".
-            .transition(.move(edge: .top).combined(with: .opacity))
+            // Drift down from under the top bar so the field reads as "moving in".
+            .transition(Motion.reveal(reduceMotion, from: .top))
     }
 
     private var tabItems: [InlineTabBar<MenuTab>.Tab] {
         MenuTab.allCases.map { .init(tag: $0, title: $0.title, count: badge(for: $0)) }
     }
 
-    /// Reveal or dismiss the search field; focus it on open, clear the query on close.
-    private func toggleSearch() {
-        withAnimation(Motion.respecting(reduceMotion, Motion.spring)) { searchActive.toggle() }
-        if searchActive {
-            // The SearchField only mounts once `searchActive` flips and its slide-in transition
-            // settles, so setting @FocusState synchronously here targets a field that doesn't yet
-            // exist and no-ops. Defer to the next runloop tick (mirrors ApproveComposer.onAppear).
-            DispatchQueue.main.async { searchFocused = true }
-        } else {
-            searchText = ""
-        }
+    var isSearching: Bool {
+        showsFilters && searchActive
     }
 
-    /// Just open the Settings scene. The activation dance an `LSUIElement` agent app
-    /// needs to make that window take keyboard focus — and the demotion back to a
-    /// no-Dock-icon agent on close — is owned entirely by `WindowActivator` inside
-    /// `SettingsView`, so it applies however Settings is opened (this button, the
-    /// sign-in prompt, or the system ⌘, shortcut).
-    private func openSettingsWindow() {
-        openSettings()
+    /// Reveal the search field, or just go back to it when it is already there.
+    func openSearch() {
+        guard showsFilters else { return }
+        withAnimation(Motion.moving(reduceMotion, Motion.spring)) { searchActive = true }
+        // The SearchField only mounts once `searchActive` flips and its slide-in transition
+        // settles, so setting @FocusState synchronously here targets a field that doesn't yet
+        // exist and no-ops. Defer to the next runloop tick (mirrors ApproveComposer.onAppear).
+        DispatchQueue.main.async { searchFocused = true }
+    }
+
+    func closeSearch() {
+        withAnimation(Motion.moving(reduceMotion, Motion.spring)) { searchActive = false }
+        searchText = ""
     }
 
     /// Unfiltered tab inventory: PR/issue item sums and the unread-notification count. `nil`
@@ -231,7 +231,7 @@ struct MenuContentView: View {
         case .prs: store.prCount
         case .issues: store.issueCount
         case .notifications: store.unreadNotificationCount
-        // Actions surfaces the actionable count (failing / running); Releases is informational.
+        // CI surfaces the actionable count (failing / running); Releases is informational.
         case .actions: store.actionRunsAttentionCount
         case .releases: 0
         }
@@ -254,142 +254,200 @@ struct MenuContentView: View {
     /// `animatedTabContent` can keep every visited tab's body alive in a pager and slide between
     /// them — rather than rebuilding the whole eager list on each switch (the navigation hitch on a
     /// busy PR tab). Non-private so `animatedTabContent` (MenuAnimations.swift) can reach it.
-    @ViewBuilder
     func tabContent(for tab: MenuTab) -> some View {
-        // The Actions/Releases tabs load on their own (repo-feeds) wave — keep their skeleton up
+        // The CI/Releases tabs load on their own (repo-feeds) wave — keep their skeleton up
         // until that wave finishes, independent of the section/inbox first load.
         let repoFeedTab = tab == .actions || tab == .releases
-        if !store.hasLoaded || (repoFeedTab && !store.hasLoadedRepoFeeds) {
-            // Fill the taller body from the top so the skeleton reads like the list it stands
-            // in for, rather than a short block floating mid-popover.
-            LoadingView(fillsHeight: true, reservesDisclosureGutter: tab == .prs)
-                .padding(.horizontal, Theme.Spacing.sm)
-                .padding(.vertical, Theme.Spacing.xs)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        } else {
-            // Only the visible tab filters against the live query; hidden tabs (kept alive by the
-            // keep-alive pager, #61) get an empty query so their `matchesSearch` short-circuits and
-            // their row identities stay stable across keystrokes — no wasted scans on 4/5 tabs (#62).
-            let query = tab == selectedTab ? trimmedSearch : ""
-            switch tab {
-            case .prs: prList(query: query)
-            case .issues: issueList(query: query)
-            case .notifications: notificationList(query: query)
-            case .actions: actionList(query: query)
-            case .releases: releaseList(query: query)
+        let isLoading = !store.hasLoaded || (repoFeedTab && !store.hasLoadedRepoFeeds)
+        return ZStack(alignment: .top) {
+            if isLoading {
+                // Fill the taller body from the top so the skeleton reads like the list it stands
+                // in for, rather than a short block floating mid-popover.
+                LoadingView(fillsHeight: true, reservesDisclosureGutter: tab == .prs)
+                    .padding(.horizontal, Theme.Spacing.sm)
+                    .padding(.vertical, Theme.Spacing.xs)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            } else {
+                loadedContent(for: tab)
             }
+        }
+        // Cross-fades skeleton and list. Not an ambient list animation: the value flips once per
+        // first load, and later refreshes leave it alone.
+        .animation(Motion.respecting(reduceMotion, Motion.fade), value: isLoading)
+    }
+
+    @ViewBuilder
+    private func loadedContent(for tab: MenuTab) -> some View {
+        // Only the visible tab filters against the live query; hidden tabs (kept alive by the
+        // keep-alive pager, #61) get an empty query so their `matchesSearch` short-circuits and
+        // their row identities stay stable across keystrokes — no wasted scans on 4/5 tabs (#62).
+        let query = tab == selectedTab ? trimmedSearch : ""
+        switch tab {
+        case .prs: prList(query: query)
+        case .issues: issueList(query: query)
+        case .notifications: notificationList(query: query)
+        case .actions: actionList(query: query)
+        case .releases: releaseList(query: query)
         }
     }
 
     /// The whole (account-filtered) store has no loaded results — used to decide whether an
     /// error/auth-expired state should take over the tab (only when there's nothing to keep on
     /// screen). Uses the filtered projections so scoping to an empty account still reads as
-    /// caught-up rather than an error.
+    /// caught-up rather than an error, and counts a row that is just leaving, so the filters don't
+    /// go before it does.
     private var storeIsEmpty: Bool {
-        (store.prSections + store.issueSections).allSatisfy(\.items.isEmpty)
-            && store.visibleNotifications.isEmpty
+        (listedPRSections + listedIssueSections).allSatisfy(\.items.isEmpty)
+            && listedNotifications.isEmpty
             && store.visibleActionRuns.isEmpty
             && store.visibleReleases.isEmpty
     }
 
     /// Show the search field and PR filter chips only when there's a loaded, filterable list —
-    /// not during first load, an expired session, or an empty store.
+    /// not during first load or over an empty store. An expired session doesn't matter: its rows,
+    /// and those of every other account, are still there to filter.
     private var showsFilters: Bool {
-        store.hasLoaded && !store.sessionExpired && !storeIsEmpty
+        store.hasLoaded && !storeIsEmpty
     }
 
     private func prList(query: String) -> some View {
-        let groups = filteredSections(store.prSections) {
-            matchesSearch($0.item.issue, query: query) && prPredicate($0) && starredPredicate($0.item)
-        }
-        return tabScaffold(isEmpty: groups.isEmpty) {
+        sectionList(prGroups(query: query)) {
             emptyState(caughtUpTitle: "No pull requests", caughtUpMessage: "Nothing needs you right now.")
-        } content: {
-            // Flat (not `Section`) so `LazyVStack` estimates cleanly — see the container comment
-            // in `tabScaffold`. The header and its rows are plain lazy children of one `ForEach`.
-            ForEach(groups, id: \.section.id) { group in
-                SectionHeader(title: group.section.title, count: group.items.count)
-                ForEach(group.items) { item in
-                    row(item)
-                }
-            }
         }
     }
 
     private func issueList(query: String) -> some View {
-        let groups = filteredSections(store.issueSections) {
-            matchesSearch($0.item.issue, query: query) && starredPredicate($0.item)
-        }
-        return tabScaffold(isEmpty: groups.isEmpty) {
+        sectionList(issueGroups(query: query)) {
             emptyState(caughtUpTitle: "No issues", caughtUpMessage: "No issues assigned to you.")
-        } content: {
-            // Flat (not `Section`) so `LazyVStack` estimates cleanly — see the container comment
-            // in `tabScaffold`. The header and its rows are plain lazy children of one `ForEach`.
+        }
+    }
+
+    private func sectionList(
+        _ groups: [ItemGroup],
+        @ViewBuilder empty: () -> some View
+    )
+    -> some View {
+        let first = groups.first.flatMap { group in
+            group.items.first.map { MenuRowID(list: group.section.id, item: $0.id) }
+        }
+        return tabScaffold(firstRow: first, empty: empty) {
             ForEach(groups, id: \.section.id) { group in
                 SectionHeader(title: group.section.title, count: group.items.count)
                 ForEach(group.items) { item in
-                    row(item)
+                    let id = MenuRowID(list: group.section.id, item: item.id)
+                    row(item, id: id).id(id)
                 }
             }
         }
     }
 
     private func notificationList(query: String) -> some View {
-        let items = store.visibleNotifications.filter {
-            matchesSearch($0.notification, query: query)
-                && inboxReason.matches($0.notification.reason)
-                && (!starredOnly || store.isStarred($0))
-        }
-        return tabScaffold(isEmpty: items.isEmpty) {
-            emptyState(caughtUpTitle: "Inbox zero", caughtUpMessage: "Nothing unread right now.")
-        } content: {
-            ForEach(items) { notification in
-                notificationRow(notification)
+        let items = inboxItems(query: query)
+        return VStack(spacing: 0) {
+            if let message = store.inboxAccessMessage, !store.isInboxInaccessible {
+                MenuBanner(message: message)
             }
+            tabScaffold(firstRow: items.first.map { MenuRowID(.notifications, $0.id) }) {
+                if let message = store.inboxAccessMessage, store.isInboxInaccessible {
+                    EmptyStateView(
+                        title: "No inbox access", message: message, actionTitle: "Open Settings…", action: openSettings
+                    )
+                } else {
+                    emptyState(caughtUpTitle: "Inbox zero", caughtUpMessage: "Nothing unread right now.")
+                }
+            } content: {
+                ForEach(items) { notification in
+                    let id = MenuRowID(.notifications, notification.id)
+                    notificationRow(notification, isSelected: selection == id).id(id)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
+}
 
-    /// The shared per-tab frame. When the tab has rows, show them under a quiet error banner
-    /// (a partial failure — or an expired session while data is still on screen — must never
-    /// blank a populated tab). A full-screen auth/error state takes over only when the whole
-    /// store is empty, so an unrelated tab's failure can't mask this tab's caught-up state.
+/// What surrounds the rows of a tab: the scrolling list, the states in its place, and the status
+/// strip. Split into an extension to keep the primary view body within the type-length limit.
+extension MenuContentView {
+    /// The shared per-tab frame: the tab's rows, or its empty state when there is no `firstRow`. A
+    /// full-screen auth/error state takes over only when the whole store is empty, so an unrelated
+    /// tab's failure can't mask this tab's caught-up state. Otherwise the `statusStrip` reports it: a
+    /// partial failure must never blank a populated tab, nor pass for "all clear" on an empty one.
     @ViewBuilder
     private func tabScaffold(
-        isEmpty: Bool,
+        firstRow: MenuRowID?,
         @ViewBuilder empty: () -> some View,
         @ViewBuilder content: () -> some View
     )
     -> some View {
-        if !isEmpty {
-            VStack(alignment: .leading, spacing: 0) {
-                if let message = store.lastErrorMessage {
-                    errorBanner(message)
-                }
-                ScrollView {
-                    // Eager (not `LazyVStack`): the rows are variable-height, and `LazyVStack`
-                    // estimates offscreen row heights too tall on macOS — over-reserving space, so
-                    // empty gaps appear and disappear as scrolling forces re-measurement. Laying the
-                    // list out eagerly measures every row exactly (no estimation), so the geometry is
-                    // always right, and scrolling stays allocation-free (no row recycling). Kept
-                    // deliberately free of any ambient `.animation`/row `.transition`: a filter toggle
-                    // animates the diff via `withAnimation` at the chip (see MenuFilters).
-                    VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-                        content()
-                    }
-                    // A small inset so rows (and the PR disclosure chevron, which sits left of
-                    // its row) don't hug the popover edge — HoverRow adds its own inner padding.
-                    .padding(.horizontal, Theme.Spacing.sm)
-                    .padding(.vertical, Theme.Spacing.xs)
-                }
-            }
-        } else if storeIsEmpty, store.sessionExpired {
-            reconnectState
+        if storeIsEmpty, store.sessionExpired || store.reauthStatus != .idle {
+            ReconnectState(store: store, openSettings: openSettings)
         } else if storeIsEmpty, let message = store.lastErrorMessage {
-            ErrorStateView(kind: .generic) { Task { await store.refresh() } }
-                .help(message)
+            ErrorStateView(kind: store.errorKind, messageOverride: message) { Task { await store.refresh() } }
+        } else if let firstRow {
+            list(firstRow: firstRow, rows: content())
         } else {
             empty()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+
+    private func list(firstRow: MenuRowID, rows: some View) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                // Eager (not `LazyVStack`): the rows are variable-height, and `LazyVStack`
+                // estimates offscreen row heights too tall on macOS — over-reserving space,
+                // so empty gaps appear and disappear as scrolling forces re-measurement.
+                // Laying the list out eagerly measures every row exactly (no estimation), so
+                // the geometry is always right, and scrolling stays allocation-free (no row
+                // recycling). Kept deliberately free of any ambient `.animation`/row
+                // `.transition`: a filter toggle animates the diff via `withAnimation` at the
+                // chip (see MenuFilters).
+                //
+                // The small inset keeps rows (and the PR disclosure chevron, which sits left of
+                // its row) off the popover edge — HoverRow adds its own inner padding.
+                VStack(alignment: .leading, spacing: Theme.Spacing.sm) { rows }
+                    .padding(.horizontal, Theme.Spacing.sm)
+                    .id(Self.listTop)
+            }
+            // The same inset above and below, plus room to scroll the last rows out from under the
+            // strip. Safe area rather than padding, so scrolling to a row keeps it clear of both.
+            .safeAreaPadding(EdgeInsets(
+                top: Theme.Spacing.xs, leading: 0, bottom: Theme.Spacing.xs + stripHeight, trailing: 0
+            ))
+            .onChange(of: selection) { _, selected in
+                guard let selected else { return }
+                // The first row brings its section header into view too.
+                if selected == firstRow {
+                    proxy.scrollTo(Self.listTop, anchor: .top)
+                } else {
+                    proxy.scrollTo(selected)
+                }
+            }
+        }
+    }
+
+    private static let listTop = "top"
+
+    /// Errors and an expired session, over the end of the list. Above the list it would push the rows
+    /// down whenever a background refresh fails or recovers, right under the pointer.
+    private var statusStrip: some View {
+        StatusBanner(store: store, notice: stripNotice, openSettings: openSettings)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { stripHeight = $0 }
+    }
+
+    /// What the strip has to say, unless the tab shows the same thing full-size. It never does that for
+    /// a failed action.
+    private var stripNotice: StatusNotice? {
+        guard store.hasLoaded else { return nil }
+        let notice = store.statusNotice
+        if case .actionFailed = notice { return notice }
+        return showsTakeover ? nil : notice
+    }
+
+    /// With nothing to keep on screen, an error or an expired session fills the tab instead.
+    private var showsTakeover: Bool {
+        storeIsEmpty && (store.sessionExpired || store.reauthStatus != .idle || store.lastErrorMessage != nil)
     }
 
     /// The active tab's empty state: a "no matches" nudge while a search/filter is narrowing,
@@ -401,156 +459,38 @@ struct MenuContentView: View {
             EmptyStateView(intent: .caughtUp, title: caughtUpTitle, message: caughtUpMessage)
         }
     }
-
-    private func errorBanner(_ message: String) -> some View {
-        HStack(spacing: Theme.Spacing.xs) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(Theme.Palette.pending)
-            Text(message)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        .font(Theme.Typography.caption)
-        .padding(.horizontal, Theme.Spacing.md)
-        .padding(.vertical, Theme.Spacing.xs)
-    }
 }
 
-/// Filtering predicates and row builders, split into an extension to keep the primary view
-/// body within the type-length limit.
+/// Row builders, split into an extension to keep the primary view body within the type-length limit.
 extension MenuContentView {
-    // MARK: Reconnect (per-account 401 recovery)
-
-    /// The session-expired takeover. When the expired account can reconnect in place (OAuth + a
-    /// known client ID), offer a one-click device-flow "Reconnect <login>" that re-auths without
-    /// leaving the popover; otherwise (a PAT, or no stored client ID) fall back to opening
-    /// Settings. `reauthStatus` drives the intermediate states (user code, failure retry).
-    @ViewBuilder
-    private var reconnectState: some View {
-        switch store.reauthStatus {
-        case .idle:
-            if store.canReconnect, let login = store.expiredAccount?.login {
-                ErrorStateView(kind: .authExpired, retryTitle: "Reconnect \(login)") { reconnect() }
-            } else {
-                ErrorStateView(kind: .authExpired, retryTitle: "Open Settings") { openSettingsWindow() }
-            }
-        case .starting:
-            ErrorStateView(kind: .authExpired, messageOverride: "Starting reconnect…")
-        case let .awaitingAuthorization(code):
-            ErrorStateView(
-                kind: .authExpired,
-                messageOverride: "Enter code \(code) in the browser, then approve gbar to reconnect."
-            )
-        case let .failed(message):
-            ErrorStateView(kind: .authExpired, messageOverride: message, retryTitle: "Try again") { reconnect() }
-        }
-    }
-
-    /// Kick off an in-place device-flow reconnect for the expired account, opening the
-    /// verification URL via the environment's `openURL` (the store stays UI-framework-light and
-    /// just hands back the URL).
-    private func reconnect() {
-        Task { await store.reconnect { url in openURL(url) } }
-    }
-
-    // MARK: Filtering
-
-    /// Apply a per-item predicate to each section and drop the sections left empty, keeping the
-    /// remaining sections intact (routing decision: sections are never split across tabs).
-    private func filteredSections(
-        _ sections: [LoadedSection],
-        matching predicate: ((section: LoadedSection, item: AccountItem)) -> Bool
-    )
-    -> [(section: LoadedSection, items: [AccountItem])] {
-        sections
-            .map { section in (section, section.items.filter { predicate((section, $0)) }) }
-            .filter { !$0.1.isEmpty }
-    }
-
-    private var trimmedSearch: String {
-        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    var isFiltering: Bool {
-        !trimmedSearch.isEmpty
-            || starredOnly
-            || (selectedTab == .prs && prFilter != .all)
-            || (selectedTab == .notifications && inboxReason != .all)
-    }
-
-    /// The cross-tab Starred predicate for a PR/issue item — pass-through unless the toggle is on.
-    private func starredPredicate(_ item: AccountItem) -> Bool {
-        !starredOnly || store.isStarred(item)
-    }
-
-    private func matchesSearch(_ item: SearchIssue, query: String) -> Bool {
-        guard !query.isEmpty else { return true }
-        return item.title.localizedCaseInsensitiveContains(query)
-            || item.repositorySlug.localizedCaseInsensitiveContains(query)
-    }
-
-    private func matchesSearch(_ notification: GitHubNotification, query: String) -> Bool {
-        guard !query.isEmpty else { return true }
-        return notification.subject.title.localizedCaseInsensitiveContains(query)
-            || notification.repository.fullName.localizedCaseInsensitiveContains(query)
-    }
-
-    private func matchesSearch(_ item: AccountActionRun, query: String) -> Bool {
-        guard !query.isEmpty else { return true }
-        let run = item.run
-        return item.repo.localizedCaseInsensitiveContains(query)
-            || run.name.localizedCaseInsensitiveContains(query)
-            || (run.displayTitle?.localizedCaseInsensitiveContains(query) ?? false)
-            || (run.headBranch?.localizedCaseInsensitiveContains(query) ?? false)
-    }
-
-    private func matchesSearch(_ item: AccountRelease, query: String) -> Bool {
-        guard !query.isEmpty else { return true }
-        let release = item.release
-        return item.repo.localizedCaseInsensitiveContains(query)
-            || release.tagName.localizedCaseInsensitiveContains(query)
-            || (release.name?.localizedCaseInsensitiveContains(query) ?? false)
-    }
-
-    private func prPredicate(_ entry: (section: LoadedSection, item: AccountItem)) -> Bool {
-        switch prFilter {
-        case .all: true
-        case .failingCI: store.checks(for: entry.item)?.status == .failure
-        case .needsReview: entry.section.id == "review-requested"
-        }
-    }
-
-    // MARK: Rows
-
-    /// A small leading account avatar shown only in the merged multi-account view, so a row's
-    /// provenance is clear. Collapses to nothing when scoped to a single account.
-    @ViewBuilder
-    private func accountBadge(_ item: AccountItem) -> some View {
-        if showsAccountBadges {
-            Avatar(login: item.account.login, url: item.account.avatarImageURL, size: .small)
-                .gbTooltip(item.account.login)
-        }
-    }
-
     /// Route by the item itself, not just its section: a section can contain both PRs and
     /// issues (e.g. a query without `is:pr`/`is:issue`), so PRs always get the CI disclosure +
     /// Approve/Merge and issues stay read-only — whichever tab the section is routed to.
-    private func row(_ item: AccountItem) -> some View {
-        HStack(spacing: Theme.Spacing.xs) {
-            accountBadge(item)
+    private func row(_ item: AccountItem, id: MenuRowID) -> some View {
+        AccountRow(account: item.account, showsBadge: showsAccountBadges) {
             if item.issue.isPullRequest {
-                PRRowItem(store: store, item: item) { url in openURL(url) }
+                PRRowItem(
+                    store: store,
+                    item: item,
+                    rowID: id,
+                    isSelected: selection == id,
+                    rowControls: rowControls,
+                    isMenuOpen: { keys.isRunning },
+                    holdInList: { action in await holdingRows([item.id], during: action) },
+                    openURL: { url in openURL(url) }
+                )
             } else {
-                issueRow(item)
+                issueRow(item, isSelected: selection == id)
             }
         }
+        .opacity(heldRows.fading.contains(item.id) ? 0 : 1)
     }
 
-    private func issueRow(_ item: AccountItem) -> some View {
+    private func issueRow(_ item: AccountItem, isSelected: Bool) -> some View {
         Button {
             if let url = WebLink.parse(item.issue.htmlURL) { openURL(url) }
         } label: {
-            HoverRow { IssueRow(issue: item.issue, isStarred: store.isStarred(item)) }
+            HoverRow(isFocused: isSelected) { IssueRow(issue: item.issue, isStarred: store.isStarred(item)) }
         }
         .buttonStyle(.plain)
     }
@@ -558,80 +498,89 @@ extension MenuContentView {
     /// A notification row: tap the body to open it in the browser (best-effort URL from the
     /// API subject), with a hover-revealed mark-as-read action in HoverRow's trailing slot
     /// while it's unread — the same accessory pattern the PR rows use.
-    private func notificationRow(_ item: AccountNotification) -> some View {
+    private func notificationRow(_ item: AccountNotification, isSelected: Bool) -> some View {
         let notification = item.notification
-        return HStack(spacing: Theme.Spacing.xs) {
-            if showsAccountBadges {
-                Avatar(login: item.account.login, url: item.account.avatarImageURL, size: .small)
-                    .gbTooltip(item.account.login)
-            }
-            HoverRow(trailingAccessory: {
-                if notification.unread {
+        return AccountRow(account: item.account, showsBadge: showsAccountBadges) {
+            HoverRow(
+                isFocused: isSelected,
+                trailingAccessory: {
+                    if notification.unread {
+                        Button {
+                            markRead(item)
+                        } label: {
+                            Image(systemName: "checkmark")
+                        }
+                        .buttonStyle(GBButtonStyle(variant: .icon))
+                        .gbTooltip("Mark as read")
+                        .accessibilityLabel("Mark as read")
+                    }
+                },
+                content: {
                     Button {
-                        Task { await store.markRead(item) }
+                        if let url = pageURL(of: item) { openURL(url) }
                     } label: {
-                        Image(systemName: "checkmark")
+                        NotificationRow(model: NotificationRow.Model(notification, isStarred: store.isStarred(item)))
                     }
-                    .buttonStyle(GBButtonStyle(variant: .icon))
-                    .gbTooltip("Mark as read")
-                    .accessibilityLabel("Mark as read")
-                }
-            }, content: {
-                Button {
-                    if let url = WebLink.sanitize(notification.htmlURL(apiBaseURL: item.account.apiBaseURL)) {
-                        openURL(url)
+                    .buttonStyle(.plain)
+                    // The visible mark-read button is hover-gated; keep the action reachable via
+                    // VoiceOver's actions rotor on the always-present row body.
+                    .accessibilityAction(named: "Mark as read") {
+                        if notification.unread { markRead(item) }
                     }
-                } label: {
-                    NotificationRow(model: NotificationRow.Model(notification, isStarred: store.isStarred(item)))
                 }
-                .buttonStyle(.plain)
-                // The visible mark-read button is hover-gated; keep the action reachable via
-                // VoiceOver's actions rotor on the always-present row body.
-                .accessibilityAction(named: "Mark as read") {
-                    if notification.unread { Task { await store.markRead(item) } }
-                }
-            })
+            )
         }
+        .opacity(heldRows.fading.contains(item.id) ? 0 : 1)
+    }
+
+    private func markRead(_ item: AccountNotification) {
+        Task { await holdingRows([item.id]) { await store.markRead(item) } }
     }
 }
 
-/// The Actions and Releases tabs — the per-repo feeds over the watchlist. Split into their own
+/// The CI and Releases tabs — the per-repo feeds over the watchlist. Split into their own
 /// extension so the primary view body stays within the type-length limit.
 extension MenuContentView {
     func actionList(query: String) -> some View {
-        let items = store.visibleActionRuns.filter {
-            matchesSearch($0, query: query) && (!starredOnly || store.isStarred($0))
-        }
-        return tabScaffold(isEmpty: items.isEmpty) {
+        let items = runItems(query: query)
+        return tabScaffold(firstRow: items.first.map { MenuRowID(.actions, $0.id) }) {
             repoFeedEmptyState(
                 caughtUpTitle: "No recent runs",
                 caughtUpMessage: "No workflow runs in your watched repos."
             )
         } content: {
             ForEach(items) { item in
-                ActionRunRowItem(item: item, showAccountBadge: showsAccountBadges, isStarred: store.isStarred(item)) {
-                    openURL($0)
-                }
+                let id = MenuRowID(.actions, item.id)
+                ActionRunRowItem(
+                    item: item,
+                    showAccountBadge: showsAccountBadges,
+                    isStarred: store.isStarred(item),
+                    isSelected: selection == id
+                ) { openURL($0) }
+                    .id(id)
             }
         }
     }
 
     func releaseList(query: String) -> some View {
-        let items = store.visibleReleases.filter {
-            matchesSearch($0, query: query) && (!starredOnly || store.isStarred($0))
-        }
-        return tabScaffold(isEmpty: items.isEmpty) {
+        let items = releaseItems(query: query)
+        return tabScaffold(firstRow: items.first.map { MenuRowID(.releases, $0.id) }) {
             repoFeedEmptyState(caughtUpTitle: "No releases yet", caughtUpMessage: "No releases in your watched repos.")
         } content: {
             ForEach(items) { item in
-                ReleaseRowItem(item: item, showAccountBadge: showsAccountBadges, isStarred: store.isStarred(item)) {
-                    openURL($0)
-                }
+                let id = MenuRowID(.releases, item.id)
+                ReleaseRowItem(
+                    item: item,
+                    showAccountBadge: showsAccountBadges,
+                    isStarred: store.isStarred(item),
+                    isSelected: selection == id
+                ) { openURL($0) }
+                    .id(id)
             }
         }
     }
 
-    /// Empty state for the Actions/Releases tabs. When no repos are watched, nudge the user to
+    /// Empty state for the CI/Releases tabs. When no repos are watched, nudge the user to
     /// Settings (there's nothing to fetch) rather than showing a misleading "caught up" reward.
     private func repoFeedEmptyState(caughtUpTitle: String, caughtUpMessage: String) -> some View {
         if isFiltering {
@@ -640,9 +589,10 @@ extension MenuContentView {
             EmptyStateView(
                 intent: .neutral,
                 title: "No repos watched",
-                message: "Add repos in Settings ▸ Watchlist to follow their Actions and releases.",
-                actionTitle: "Open Settings…"
-            ) { openSettingsWindow() }
+                message: "Add repos in Settings ▸ Watchlist to follow their CI runs and releases.",
+                actionTitle: "Open Settings…",
+                action: openSettings
+            )
         } else {
             EmptyStateView(intent: .caughtUp, title: caughtUpTitle, message: caughtUpMessage)
         }

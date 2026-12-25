@@ -53,7 +53,7 @@ struct DesignGallery: View {
                         )
                         SearchField(placeholder: "Filter pull requests", text: $search)
                         rowStack {
-                            HoverRow { PRRow(issue: .previewOpenPR, ci: .success, isUnseen: true) }
+                            HoverRow { PRRow(issue: .previewOpenPR, ci: .success) }
                             HoverRow { PRRow(issue: .previewDraftPR, ci: .pending) }
                         }
                     }
@@ -130,22 +130,16 @@ struct DesignGallery: View {
 
                 group("PR rows") {
                     rowStack {
-                        HoverRow { PRRow(
-                            issue: .previewOpenPR,
-                            ci: .success,
-                            additions: 42,
-                            deletions: 7,
-                            isUnseen: true
-                        )
-                        }
+                        HoverRow { PRRow(issue: .previewOpenPR, ci: .success, additions: 42, deletions: 7) }
                         HoverRow { PRRow(issue: .previewDraftPR, ci: .pending) }
+                        HoverRow { PRRow(issue: .previewOpenPR, ci: .success, confirmation: "Approved") }
                         HoverRow(isFocused: true) { PRRow(issue: .previewMergedPR, additions: 3, deletions: 0) }
                     }
                 }
 
                 group("Issue rows") {
                     rowStack {
-                        HoverRow { IssueRow(issue: .previewOpenIssue, labels: ["bug", "ui"], isUnseen: true) }
+                        HoverRow { IssueRow(issue: .previewOpenIssue) }
                         HoverRow { IssueRow(issue: .previewClosedIssue) }
                     }
                 }
@@ -210,20 +204,21 @@ struct DesignGallery: View {
                             message: "No reviews need you right now."
                         )
                         LoadingView()
-                        ErrorStateView(kind: .rateLimited(resetsIn: "12m")) {}
+                        ErrorStateView(kind: .rateLimited) {}
                     }
                 }
             }
             .padding(Theme.Spacing.lg)
         }
         .frame(width: 420, height: 900)
+        .gbTooltipHost()
     }
 
     private func group(_ title: String, @ViewBuilder content: () -> some View) -> some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             Text(title.uppercased())
                 .font(Theme.Typography.sectionLabel)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
                 .kerning(0.4)
             content()
         }

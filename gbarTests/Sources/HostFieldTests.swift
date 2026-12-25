@@ -26,4 +26,15 @@ final class HostFieldTests: XCTestCase {
         XCTAssertNotNil(HostField.error("ghe.corp.com"))
         XCTAssertNil(HostField.url("ghe.corp.com"))
     }
+
+    /// Only a blank field means the default host. Falling back for a mistyped one would hand an
+    /// Enterprise token to github.com.
+    func testInvalidHostNeverResolvesToTheDefault() throws {
+        let fallback = try XCTUnwrap(URL(string: "https://api.github.com"))
+
+        XCTAssertEqual(HostField.resolve("  ", fallback: fallback), fallback)
+        XCTAssertEqual(HostField.resolve("https://ghe.example.com/api/v3", fallback: fallback)?.host, "ghe.example.com")
+        XCTAssertNil(HostField.resolve("http://ghe.example.com", fallback: fallback))
+        XCTAssertNil(HostField.resolve("ghe.corp.com", fallback: fallback))
+    }
 }

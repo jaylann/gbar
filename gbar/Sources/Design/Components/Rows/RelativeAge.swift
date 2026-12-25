@@ -1,4 +1,35 @@
-import Foundation
+import SwiftUI
+
+/// The age in a row's meta line. Redraws itself every minute, because a row whose data doesn't
+/// change is never redrawn otherwise and would still say "now" hours later.
+struct RelativeAge: View {
+    let date: Date
+    /// What happened then, e.g. "Updated", for ages that could mean more than one thing. The tooltip
+    /// and VoiceOver say it; the row has no space for it.
+    var event: String?
+
+    var body: some View {
+        if let event {
+            age(spokenAs: event)
+                .gbTooltip("\(event) \(date.formatted(date: .abbreviated, time: .shortened))")
+        } else {
+            age(spokenAs: nil)
+        }
+    }
+
+    private func age(spokenAs event: String?) -> some View {
+        TimelineView(.everyMinute) { context in
+            // The timeline's date is the start of the current minute, which can be up to a minute
+            // behind when the row is drawn between two ticks.
+            let text = Text(verbatim: date.compactAgo(relativeTo: max(context.date, .now)))
+            if let event {
+                text.accessibilityLabel("\(event) \(date.formatted(.relative(presentation: .numeric)))")
+            } else {
+                text
+            }
+        }
+    }
+}
 
 extension Date {
     /// Compact "time ago" for row metadata: `now`, `5m`, `3h`, `2d`, `6w`, `1y`.

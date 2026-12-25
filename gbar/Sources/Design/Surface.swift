@@ -5,7 +5,7 @@ import SwiftUI
 /// a scanned list stays quiet and only the pointed-at row lifts. Deliberately
 /// tint-neutral (built on `Color.primary`/`link`) so it reads on both appearances.
 enum Surface {
-    /// The popover's opaque base. The `MenuBarExtra(.window)` material is very
+    /// The popover's opaque base. The `NSPopover` material is very
     /// translucent, so the desktop bleeds through and muddies every color — this solid
     /// (very slightly lifted in dark, so it reads as foreground over the menu bar)
     /// makes the palette render true, like the gallery.

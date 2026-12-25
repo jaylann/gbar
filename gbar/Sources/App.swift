@@ -13,19 +13,20 @@ struct GbarApp: App {
     @NSApplicationDelegateAdaptor(StatusItemController.self) private var appDelegate
 
     var body: some Scene {
-        // A tiny, permanently-hidden window that keeps a view in the scene graph so
+        // A permanently-hidden window that keeps a view in the scene graph so
         // `@Environment(\.openWindow)` resolves — the only reliable way to open the Settings
         // window from our AppKit status item. Must be declared *before* the Settings window.
         Window("", id: "gbar.settingsOpener") {
             SettingsOpener()
         }
         .windowResizability(.contentSize)
-        .defaultSize(width: 1, height: 1)
+        .defaultSize(SettingsOpener.size)
 
         // A plain `Window` (not a `Settings` scene) so `.hiddenTitleBar` applies: it drops the
         // vibrancy titlebar material that a `Settings` scene forces on and tints wallpaper-side,
-        // letting `Surface.canvas` fill the whole window for one seamless surface. `⌘,` is lost
-        // but irrelevant — this `LSUIElement` agent app opens Settings from the status item only.
+        // letting `Surface.canvas` fill the whole window for one seamless surface. The `⌘,` that a
+        // `Settings` scene brings is lost with it; the popover handles that key itself (see
+        // `MenuKeyboard.swift`).
         Window("gbar Settings", id: "gbar.settings") {
             SettingsView(store: appDelegate.store)
         }
@@ -39,11 +40,16 @@ struct GbarApp: App {
 /// Settings window whenever the status item posts `.gbarOpenSettings`. `WindowActivator` inside
 /// `SettingsView` owns the focus + agent-demotion dance once the window appears.
 private struct SettingsOpener: View {
+    /// Never seen, but it has to be a normal window size. At 1×1 the window is smaller than its own
+    /// title bar, SwiftUI and AppKit keep correcting each other's size, and on macOS 26 AppKit ends
+    /// that loop with an exception on the first launch after an install.
+    static let size = CGSize(width: 200, height: 100)
+
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Color.clear
-            .frame(width: 1, height: 1)
+            .frame(width: Self.size.width, height: Self.size.height)
             .background(WindowHider())
             .onReceive(NotificationCenter.default.publisher(for: .gbarOpenSettings)) { _ in
                 NSApp.setActivationPolicy(.regular)
@@ -57,8 +63,16 @@ private struct SettingsOpener: View {
 /// without ever showing a stray window: transparent, offscreen, non-interactive, ordered out,
 /// and excluded from state restoration so macOS can't resurrect it visible on the next launch.
 private struct WindowHider: NSViewRepresentable {
+    /// Hides the window as soon as it's attached, before it is first drawn, so it can't flash up.
+    private final class HidingView: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            window?.alphaValue = 0
+        }
+    }
+
     func makeNSView(context _: Context) -> NSView {
-        let view = NSView()
+        let view = HidingView()
         Task { @MainActor in Self.hide(view.window) }
         return view
     }

@@ -16,33 +16,29 @@ struct CheckRow: View {
     let model: Model
 
     var body: some View {
-        HStack(alignment: .center, spacing: Theme.Spacing.sm) {
-            CIStatusIndicator(status: model.status)
-                .frame(width: 16)
+        RowScaffold(
+            title: model.workflow,
+            meta: MetaLine(items: [.repo(model.repo), .ref(model.branch)]),
+            icon: { CIStatusIndicator(status: model.status) },
+            trailing: { DurationText(model.duration) }
+        )
+    }
+}
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(model.workflow)
-                    .font(Theme.Typography.rowTitle)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                HStack(spacing: Theme.Spacing.xs) {
-                    Text(model.repo)
-                    Text(model.branch)
-                        .font(Theme.Typography.mono)
-                        .foregroundStyle(Theme.Palette.link)
-                }
-                .font(Theme.Typography.caption)
+/// How long a run took, in the trailing slot of the CI rows. Nothing while it is still running.
+struct DurationText: View {
+    let duration: String?
+
+    init(_ duration: String?) {
+        self.duration = duration
+    }
+
+    var body: some View {
+        if let duration {
+            Text(verbatim: duration)
+                .font(Theme.Typography.mono)
                 .foregroundStyle(.secondary)
-                .lineLimit(1)
-            }
-
-            Spacer(minLength: Theme.Spacing.sm)
-
-            if let duration = model.duration {
-                Text(duration)
-                    .font(Theme.Typography.mono)
-                    .foregroundStyle(.secondary)
-            }
+                .fixedSize()
         }
     }
 }

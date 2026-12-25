@@ -24,6 +24,20 @@ final class AppStore {
         didSet { recomputeNotificationProjection() }
     }
 
+    /// Accounts whose token GitHub refuses to show an inbox for (403): a fine-grained token, or a
+    /// classic one without the `notifications` scope. Everything else works for them, so this is
+    /// not an error — the Inbox tab explains it (see `inaccessibleInboxAccounts`).
+    var inboxInaccessibleAccounts: Set<Account.ID> = []
+
+    /// Accounts whose search results leave out organizations that want the token authorized for
+    /// single sign-on. Like a refused inbox this is no error; views read `ssoNotice`.
+    var ssoLimitedAccounts: Set<Account.ID> = []
+
+    /// When each account's last successful inbox fetch *started*. "Mark all read" sends it along so
+    /// GitHub leaves threads alone that arrived after what the user is looking at.
+    @ObservationIgnored
+    var inboxFetchedAt: [Account.ID: Date] = [:]
+
     /// Cached account-filtered projections the menu renders from — the PRs/Issues tab sections and
     /// the visible notification inbox. Recomputed by the `recompute*` helpers in `AppStoreProjections`
     /// only when `sections`, `notifications`, or `accountFilter` change, so a view body pass (e.g.
@@ -43,6 +57,8 @@ final class AppStore {
     /// hydrated → the row stays optimistic (buttons show). Written only by the hydration wave
     /// and the reset sites here; views read only.
     var prGates: [PRCheckKey: PRGate] = [:]
+    /// Changed lines per PR, keyed and hydrated like `prChecks`. Views read `diffStat(for:)`.
+    var prDiffStats: [PRCheckKey: PRDiffStat] = [:]
     /// Monotonic clock for `prGates` writes. Both writers — the hydration wave's fresh full-fetch
     /// (`publishChecks`) and the merge-readiness poll's single-key write (`refreshPRState`) — take
     /// a tick when they *issue* their detail fetch, so a batch republish can resolve each key by
@@ -57,11 +73,15 @@ final class AppStore {
     @ObservationIgnored
     var prGateSeq: [PRCheckKey: Int] = [:]
     /// What each PR looked like at its last successful hydration — the `updated_at` we hydrated
-    /// against and whether its CI had settled. Lets the next wave skip the detail/reviews/check-runs
-    /// refetch for a PR that hasn't changed (see `canSkipHydration`). Never read from a view, so
-    /// it's `@ObservationIgnored` — it's a request-saving cache, not display state.
+    /// against and the head commit. Lets the next wave skip the detail/reviews refetch for a PR that
+    /// hasn't changed (see `reusableMark(for:)`), and pins a merge to the commit its gate is about.
+    /// Never read from a view, so it's `@ObservationIgnored`.
     @ObservationIgnored
     var prHydrationMark: [PRCheckKey: HydrationMark] = [:]
+    /// Until when each account's CI loading pauses because its GraphQL budget is spent (see
+    /// `fetchBatch`). That is a budget of its own, so `rateLimitedUntil` has nothing to do with it.
+    @ObservationIgnored
+    var graphQLPausedUntil: [Account.ID: Date] = [:]
     /// Cache of the viewer's merge signals per repo (push access + allowed strategies), keyed
     /// `"\(accountID)\n\(slug)"`. Filled lazily during hydration so we don't refetch
     /// `GET /repos/{repo}` every poll; a repo's permissions/settings rarely change within a
@@ -72,13 +92,21 @@ final class AppStore {
     /// membership), keyed by account. A cross-tab signal: rows on a starred repo get a marker,
     /// and the "Starred" filter narrows every tab to them. Loaded best-effort alongside sections.
     var starredByAccount: [Account.ID: Set<String>] = [:]
-    /// Recent Actions workflow runs across the watched repos (see `watchlist`), merged and sorted
-    /// newest-first. Written only by the repo-feeds hydration wave (`AppStoreRepoFeeds.swift`) and
-    /// the reset sites here, so it's internal (not `private(set)`); views read only.
+    /// Recent Actions workflow runs across the watched repos (see `watchlist`), sorted newest-first.
+    /// Every account's own rows, so a run several accounts can see is in here several times; views
+    /// read `visibleActionRuns`. Written only by the repo-feeds hydration wave
+    /// (`AppStoreRepoFeeds.swift`) and the reset sites here, so it's internal (not `private(set)`).
     var actionRuns: [AccountActionRun] = []
-    /// Recent releases across the watched repos, merged and sorted newest-first. Written only by
-    /// the same wave as `actionRuns`; views read only.
+    /// Recent releases across the watched repos, kept like `actionRuns` and written by the same
+    /// wave; views read `visibleReleases`.
     var releases: [AccountRelease] = []
+    /// Watched repos (lowercased slugs) that no account could find as of the last wave. Views read
+    /// `watchRepoIssue(_:)`.
+    var missingWatchRepos: Set<String> = []
+    /// Which watched repos an account turned out not to see, so that not every poll asks again (see
+    /// `RepoRefusal`).
+    @ObservationIgnored
+    var repoRefusals: [RepoKey: RepoRefusal] = [:]
     /// Bumped on every repo-feeds wave (and on account add/remove/sign-out) so a slow in-flight
     /// wave can detect it's stale and drop its writes — mirrors `checksGeneration`.
     var repoFeedsGeneration = 0
@@ -90,20 +118,31 @@ final class AppStore {
     var hasLoadedRepoFeeds = false
     var isRefreshing = false
     var lastErrorMessage: String?
-    /// When GitHub last rate-limited a load (from `Retry-After` / `X-RateLimit-Reset`), the time
-    /// access is expected back. The poll loop backs off until then instead of re-polling into
-    /// GitHub's secondary rate limit; `nil` when not rate-limited. Recomputed every refresh.
+    /// Why the user's last action failed, ready to show. Not in `lastErrorMessage`, because every
+    /// refresh rewrites that. Goes with the next action, when the menu closes, and with a sign-out.
+    var actionError: String?
+    /// When GitHub last rate-limited us (from `Retry-After` / `X-RateLimit-Reset`), the time access
+    /// is expected back. The poll loop and every refresh the user didn't ask for hold off until
+    /// then (see `isRateLimited`); `nil` when not rate-limited. Recomputed every refresh, and
+    /// raised by a CI hydration wave that runs into a limit of its own.
     var rateLimitedUntil: Date?
-    var sessionExpired = false
-    /// The account whose token last returned a 401, if any — drives the per-account "Reconnect
-    /// <login>" prompt (see `AppStore+Reauth`). `nil` when no session is expired. If several
-    /// accounts expire at once, this tracks the first in account order — a documented v1
-    /// simplification; the user can repeat the reconnect for the next one.
-    private(set) var expiredAccountID: Account.ID?
-    /// Progress of an in-place device-flow reconnect triggered from the 401 prompt. `.idle`
-    /// except while a reconnect is running (or just failed). Driven by `reconnect(openURL:)` in
-    /// `AppStore+Reauth` (internal setter so that extension can update it).
+    /// Every account whose session is gone: its token was rejected (401), or is missing from the
+    /// Keychain. Views read `sessionExpired`, `expiredAccount` and `isSessionExpired(_:)` (see
+    /// `AppStore+Reauth`); written by the refresh, by user actions and by `reconnect`.
+    var expiredAccountIDs: Set<Account.ID> = []
+    /// Progress of an in-place device-flow reconnect. `.idle` except while one is running (or just
+    /// failed). Driven by `reconnect(accountID:openURL:)` in `AppStore+Reauth`.
     var reauthStatus: ReauthStatus = .idle
+    /// The account `reauthStatus` is about; `nil` while that is `.idle`. One reconnect runs at a
+    /// time, however many accounts are expired.
+    var reauthAccountID: Account.ID?
+    /// The reconnect a view started, so it can be cancelled.
+    @ObservationIgnored
+    var reconnectTask: Task<Void, Never>?
+    /// Where adding an account stands, and the task doing it (see `AppStore+AddAccount`).
+    var signInStatus: SignInStatus = .idle
+    @ObservationIgnored
+    var signInTask: Task<Void, Never>?
     /// True once at least one refresh has completed — lets the UI tell "first load"
     /// (show a skeleton) apart from "loaded and genuinely empty" (show caught-up).
     private(set) var hasLoaded = false
@@ -246,6 +285,19 @@ final class AppStore {
     /// persisted — always re-read live so it tracks System Settings.
     var notificationAuthStatus: NotificationAuthStatus?
 
+    // MARK: Wake and network recovery
+
+    /// Reports that the Mac woke up or the network came back. Injected by the app
+    /// (`StatusItemController`) like `notifier`; nil in tests that don't exercise it.
+    @ObservationIgnored
+    var recoveryMonitor: (any RecoveryMonitoring)? {
+        didSet { recoveryMonitor?.onRecovery = { [weak self] in self?.recoveryDetected() } }
+    }
+
+    /// The pending or running refresh after a recovery signal (see `recoveryDetected`).
+    @ObservationIgnored
+    var recoveryTask: Task<Void, Never>?
+
     // MARK: Launch at login
 
     /// Registers/unregisters gbar as a macOS login item. Injected by the app
@@ -259,6 +311,8 @@ final class AppStore {
     /// `refreshLaunchAtLoginStatus()`, tracking changes made in System Settings. Inline default
     /// lets the test-only init skip it.
     var launchAtLoginEnabled = false
+    /// Why the toggle isn't where the user last put it, ready to show next to it.
+    var launchAtLoginError: String?
 
     /// Master switch for desktop notifications, plus per-category toggles. All default on;
     /// persisted like `apiBaseURL`. Inline defaults let the test-only init skip them.
@@ -294,25 +348,21 @@ final class AppStore {
 
     static let badgeSourcesKey = "gbar.badgeSources"
 
-    /// Notification baselines, keyed by a composite of the owning account so ids never collide
-    /// across hosts. See `AppStoreNotifications.swift` for the diff + seeding logic.
+    /// Notification baselines, kept per account so ids never collide across hosts. See
+    /// `AppStoreNotifications.swift` for the diff + seeding logic.
     ///
-    /// - `seenSectionItemKeys`: `"<account.id>\n<query.id>\n<issue.id>"` for every successfully
-    ///   loaded section item. Query-scoped so a single failed section can be preserved
-    ///   independently of its siblings.
-    /// - `seededSectionKeys`: `"<account.id>\n<query.id>"` pairs whose first (silent) load has
-    ///   happened, so their next new item notifies rather than re-seeding.
-    /// - `lastUnreadInboxKeys`: `"<account.id>\n<notification.id>"` for the previous poll's unread
-    ///   threads; `seededInboxAccounts`: account ids whose inbox has been seeded.
-    /// - `lastCheckStatus`: last observed terminal CI status per `(account, PR)`.
+    /// - `sectionBaselines`: what each saved query last answered, and to which search text. Per
+    ///   query so a single failed section can be preserved independently of its siblings. No entry
+    ///   (or another text) means the next answer is the first, which seeds silently.
+    /// - `inboxBaselines`: the newest thread activity seen in each inbox, and which threads were
+    ///   unread. No entry means not seeded.
+    /// - `checkBaselines`: last observed CI status per `(account, PR)`, and for which commit.
     /// - `lastSectionPollDate`: when the last *successful* section poll ran. Gates the section
     ///   recency filter — after a gap longer than the recency window (sleep/outage/polling off)
     ///   the filter is skipped so a genuinely-new item isn't dropped just for predating the gap.
-    var seenSectionItemKeys: Set<String> = []
-    var seededSectionKeys: Set<String> = []
-    var lastUnreadInboxKeys: Set<String> = []
-    var seededInboxAccounts: Set<Account.ID> = []
-    var lastCheckStatus: [PRCheckKey: CIStatus] = [:]
+    var sectionBaselines: [SectionKey: SectionBaseline] = [:]
+    var inboxBaselines: [Account.ID: NotificationDiff.InboxBaseline] = [:]
+    var checkBaselines: [PRCheckKey: NotificationDiff.CheckBaseline] = [:]
     var lastSectionPollDate: Date?
 
     /// User-editable menu sections. Seeded from `SearchQuery.defaults` on first launch;
@@ -368,16 +418,8 @@ final class AppStore {
         }
         // Key absent → first launch, seed defaults. Key present (even if `[]`) → the user
         // may have intentionally cleared the list, so respect it and don't resurrect defaults.
-        if let data = defaults.data(forKey: Self.savedQueriesKey) {
-            do {
-                savedQueries = try JSONDecoder().decode([SearchQuery.Section].self, from: data)
-            } catch {
-                Log.store.error("saved queries decode failed: \(error.localizedDescription, privacy: .public)")
-                savedQueries = SearchQuery.defaults
-            }
-        } else {
-            savedQueries = SearchQuery.defaults
-        }
+        savedQueries = defaults.data(forKey: Self.savedQueriesKey)
+            .map(Self.decodeSavedQueries) ?? SearchQuery.defaults
         // Watchlist starts empty — the Actions/Releases tabs prompt the user to add repos.
         if let data = defaults.data(forKey: Self.watchlistKey) {
             do {
@@ -463,7 +505,11 @@ extension AppStore {
     /// in-flight run was built from a now-stale snapshot of (e.g. `reconnect` after storing a
     /// fresh token). Force supersedes the in-flight run — cancels it and starts a fresh one —
     /// rather than coalescing onto a result computed from the old token.
-    func refresh(force: Bool = false) async {
+    ///
+    /// Without `isAutomatic` the user asked for this, with the refresh button or by signing in. Then
+    /// it also looks again for the watched repos an account couldn't see so far.
+    func refresh(force: Bool = false, isAutomatic: Bool = false) async {
+        if !isAutomatic { repoRefusals = [:] }
         if let existing = refreshTask {
             // Force supersedes the stale run (cancel + let it unwind — it drops its writes on
             // `Task.isCancelled`); otherwise coalesce onto it and return.
@@ -507,29 +553,23 @@ extension AppStore {
             if !isSignedIn { hasLoaded = true }
             return
         }
+        // The previous error state stays up until this run has an answer (`applyErrorState`).
+        // Clearing it here would show "Nothing needs you right now" for the length of every refresh
+        // to someone who is offline or signed out.
         isRefreshing = true
-        lastErrorMessage = nil
-        // Clear both halves of the expired-session state together — leaving `expiredAccountID`
-        // behind would let `expiredAccount` resolve a stale account mid-refresh, before
-        // `applyErrorState` recomputes the pair.
-        sessionExpired = false
-        expiredAccountID = nil
-        rateLimitedUntil = nil
         defer { isRefreshing = false }
 
-        // One API client per account (skipping any whose token has gone missing), reused for
-        // both the section load and CI hydration.
-        let accountAPIs = currentAccountAPIs()
-        guard !accountAPIs.isEmpty else {
-            hasLoaded = true
-            return
-        }
-
+        // One API client per account, reused for both the section load and CI hydration.
+        let apis = currentAPIs()
         let queries = savedQueries
         var loadsByAccount: [Account.ID: AccountLoad] = [:]
         await withTaskGroup(of: AccountLoad.self) { group in
-            for pair in accountAPIs {
-                group.addTask { await Self.load(account: pair.account, api: pair.api, queries: queries) }
+            for account in accounts {
+                guard let api = apis[account.id] else {
+                    loadsByAccount[account.id] = .withoutToken(account)
+                    continue
+                }
+                group.addTask { await Self.load(account: account, api: api, queries: queries) }
             }
             for await load in group {
                 loadsByAccount[load.account.id] = load
@@ -551,125 +591,83 @@ extension AppStore {
 
         sections = mergeSections(loadsByAccount, queries: queries)
         notifications = mergeNotifications(loadsByAccount)
+        mergeInboxAccess(loadsByAccount)
+        mergeSSOLimits(loadsByAccount, queries: queries)
         mergeStarred(loadsByAccount)
         applyErrorState(from: loadsByAccount)
 
-        kickOffHydration(accountAPIs: accountAPIs)
+        // An account that stopped answering would only stall the many more hydration requests too.
+        // Leaving it out keeps what is known about its PRs and feeds.
+        kickOffHydration(apis: apis.filter { loadsByAccount[$0.key]?.failures.endsLoad != true })
         hasLoaded = true
     }
 
     /// Fire the non-blocking CI + per-repo-feed hydration waves, unless we're rate-limited — those
     /// are an N+1 over the PR list, so skipping them while limited avoids digging the hole deeper
     /// (the sections/notifications that already loaded still show; feeds rehydrate next poll).
-    private func kickOffHydration(accountAPIs: [(account: Account, api: GitHubAPI)]) {
-        let apis = Dictionary(uniqueKeysWithValues: accountAPIs.map { ($0.account.id, $0.api) })
-        guard !hydrationSkippedForRateLimit(apis: apis) else { return }
+    private func kickOffHydration(apis: [Account.ID: GitHubAPI]) {
+        guard !hydrationSkippedForRateLimit() else { return }
         hydrateChecks(for: sections, apis: apis)
         hydrateRepoFeeds(apis: apis)
     }
 
-    private func currentAccountAPIs() -> [(account: Account, api: GitHubAPI)] {
-        accounts.compactMap { account in
-            guard let token = tokenForAccount(account) else { return nil }
-            return (account, makeAPI(account.apiBaseURL, token))
-        }
-    }
-
-    /// Merge each query's per-account results into one section, preserving section order
-    /// (savedQueries) and account order (accounts). A section is included only if at least one
-    /// account returned it, mirroring the single-account behaviour of skipping a failed query.
-    private func mergeSections(
-        _ loads: [Account.ID: AccountLoad],
-        queries: [SearchQuery.Section]
-    )
-    -> [LoadedSection] {
-        var merged: [LoadedSection] = []
-        for query in queries where query.isRunnable {
-            let anyReturned = accounts.contains { loads[$0.id]?.sections[query.id] != nil }
-            guard anyReturned else { continue }
-            var items: [AccountItem] = []
-            for account in accounts {
-                let issues = loads[account.id]?.sections[query.id] ?? []
-                items.append(contentsOf: issues.map { AccountItem(account: account, issue: $0) })
-            }
-            merged.append(LoadedSection(id: query.id, title: query.title, items: items, kind: query.resolvedKind))
-        }
-        return merged
-    }
-
-    private func mergeNotifications(_ loads: [Account.ID: AccountLoad]) -> [AccountNotification] {
-        accounts.flatMap { account in
-            (loads[account.id]?.notifications ?? [])
-                .map { AccountNotification(account: account, notification: $0) }
-        }
-    }
-
-    /// Any 401 surfaces the reconnect prompt; otherwise the first non-auth error message wins.
-    /// Records which account expired (first in account order) so the prompt can offer a
-    /// per-account "Reconnect <login>" rather than a global sign-in.
+    /// Any expired session surfaces the reconnect prompt; otherwise the first other error message
+    /// (in account order) wins.
     private func applyErrorState(from loads: [Account.ID: AccountLoad]) {
-        let expired = accounts.first { loads[$0.id]?.sessionExpired == true }
-        sessionExpired = expired != nil
-        expiredAccountID = expired?.id
+        let failures = accounts.compactMap { loads[$0.id]?.failures }
+        expiredAccountIDs = Set(accounts.map(\.id).filter { id in
+            guard let failures = loads[id]?.failures else { return false }
+            // Not being reachable says nothing about the session, so an expired one stays expired.
+            return failures.sessionExpired || (failures.isUnreachable && expiredAccountIDs.contains(id))
+        })
+        settleFailedReconnect()
         // Back off to the latest reset any account reported (nil clears a prior limit).
-        rateLimitedUntil = loads.values.compactMap(\.rateLimitedUntil).max()
-        if expired != nil {
-            lastErrorMessage = "Session expired — reconnect in Settings."
+        rateLimitedUntil = failures.compactMap(\.rateLimitedUntil).max()
+        if sessionExpired {
+            lastErrorMessage = AuthErrorCopy.sessionExpired
         } else if let until = rateLimitedUntil {
             lastErrorMessage = AuthErrorCopy.rateLimitMessage(until: until)
         } else {
-            lastErrorMessage = loads.values.compactMap(\.errorMessage).first
+            lastErrorMessage = failures.compactMap(\.message).first
         }
-    }
-
-    /// Flag one account's session as expired — used by quick actions on a 401 so the reconnect
-    /// prompt can offer a per-account "Reconnect <login>", matching the refresh path. Lives here
-    /// because `expiredAccountID` has a `private(set)` setter scoped to this file.
-    func markSessionExpired(accountID: Account.ID) {
-        sessionExpired = true
-        expiredAccountID = accountID
     }
 
     /// Mark a notification thread read on the server (using its own account's token), then
     /// drop it from the local inbox once the call succeeds (pessimistic). On failure the item
-    /// stays put and the error surfaces via `lastErrorMessage`.
+    /// stays put and the error surfaces via `actionError`.
     func markRead(_ item: AccountNotification) async {
-        guard let token = tokenForAccount(item.account) else { return }
-        let api = makeAPI(item.account.apiBaseURL, token)
+        guard let api = actionAPI(for: item.account) else { return }
         do {
             try await api.markNotificationRead(threadID: item.notification.id)
             notifications.removeAll { $0.id == item.id }
-            lastErrorMessage = nil
+            forgetUnread([item])
         } catch {
             // A dead token here means the same thing as on a quick action — flag the account
             // expired and prompt a reconnect rather than a generic, dead-end failure message.
             if case .http(401) = error as? GitHubClient.ClientError {
                 markSessionExpired(accountID: item.account.id)
-                lastErrorMessage = "Session expired — reconnect in Settings."
             } else {
-                lastErrorMessage = "Couldn't mark notification as read."
+                actionError = "Couldn't mark notification as read."
             }
             Log.network.error("mark notification read failed: \(error.localizedDescription, privacy: .public)")
         }
     }
 
-    /// Drop every loaded notification belonging to `accountID` — the mutating half of the bulk
-    /// mark-read flow, kept here because `notifications` has a `private(set)` setter scoped to
-    /// this file.
-    func dropNotifications(forAccount accountID: Account.ID) {
-        notifications.removeAll { $0.account.id == accountID }
+    /// Drop the threads that a bulk mark-read covered, unless one has been touched since it was
+    /// `listed`: GitHub keeps that one unread. Kept here because `notifications` has a
+    /// `private(set)` setter scoped to this file.
+    func dropNotifications(_ listed: [AccountNotification]) {
+        let versions = Dictionary(listed.map { ($0.id, $0.notification.updatedAt) }) { first, _ in first }
+        func isRead(_ thread: AccountNotification) -> Bool {
+            versions[thread.id] == thread.notification.updatedAt
+        }
+        forgetUnread(notifications.filter(isRead))
+        notifications.removeAll(where: isRead)
     }
 
     /// Drop an item (by composite id) from every loaded section — optimistic UI after a merge.
     func removeItem(id: AccountItem.ID) {
-        sections = sections.map { section in
-            LoadedSection(
-                id: section.id,
-                title: section.title,
-                items: section.items.filter { $0.id != id },
-                kind: section.kind
-            )
-        }
+        sections = sections.map { section in section.filteringItems { $0.id != id } }
     }
 }
 
@@ -678,12 +676,24 @@ extension AppStore {
 extension AppStore {
     /// Validate a token against `currentUser()`, then connect it as an account. Throws on an
     /// invalid token (so the caller can show an inline error) and leaves state untouched.
-    func addAccount(token: String, kind: Credential.Kind, apiBaseURL: URL) async throws {
+    /// `oauthClientID` is the OAuth app the token came from; nil for a pasted token.
+    @discardableResult
+    func addAccount(
+        token: String,
+        kind: Credential.Kind,
+        apiBaseURL: URL,
+        oauthClientID: String? = nil
+    ) async throws
+    -> Account {
         let api = makeAPI(apiBaseURL, token)
         let user = try await api.currentUser()
-        let account = Account(login: user.login, avatarURL: user.avatarURL, kind: kind, apiBaseURL: apiBaseURL)
+        // Cancelled in just this moment: then the account must not turn up after all.
+        try Task.checkCancellation()
+        var account = Account(login: user.login, avatarURL: user.avatarURL, kind: kind, apiBaseURL: apiBaseURL)
+        account.oauthClientID = oauthClientID
         try storeToken(token, account.keychainKey)
         // Re-adding an existing login (e.g. reconnect) replaces the stale metadata in place.
+        forgetAccountReplaced(by: account)
         accounts.removeAll { $0.id == account.id }
         accounts.append(account)
         persistAccounts()
@@ -692,15 +702,21 @@ extension AppStore {
         repoFeedsTask?.cancel()
         repoFeedsGeneration += 1
         lastErrorMessage = nil
-        sessionExpired = false
-        expiredAccountID = nil
-        reauthStatus = .idle
+        forgetExpiry(of: account.id)
         startPolling()
         // Force: a poll refresh may already be in flight, built from the account list *before* this
         // account was appended. A non-force call would coalesce onto it and return, leaving the new
         // account's data unloaded until the next poll (or never, with polling off). Supersede it so
         // the new account loads now — mirroring `reconnect` (#10).
         await refresh(force: true)
+        return account
+    }
+
+    /// Remember the OAuth app an account signs in with, once a reconnect has proved that it works.
+    func recordOAuthClientID(_ clientID: String, for id: Account.ID) {
+        guard let index = accounts.firstIndex(where: { $0.id == id }) else { return }
+        accounts[index].oauthClientID = clientID
+        persistAccounts()
     }
 
     /// Remove one account: drop its token, metadata, and all of its merged data. If it was the
@@ -711,43 +727,54 @@ extension AppStore {
         deleteToken(account.keychainKey)
         persistAccounts()
         if accountFilter == id { accountFilter = nil }
+        forgetExpiry(of: id)
+        forgetLoadedData(of: id)
+        if accounts.isEmpty {
+            resetSignedOutState()
+        } else {
+            startPolling()
+        }
+    }
+
+    /// `account` is about to take the place of the one with its id. An id is only a login, so on
+    /// another host that is somebody else. Nothing of theirs may stay: a click on one of their rows
+    /// would send the new account's token to the old host.
+    private func forgetAccountReplaced(by account: Account) {
+        guard accounts.contains(where: { $0.id == account.id && !$0.isSameIdentity(as: account) }) else { return }
+        forgetLoadedData(of: account.id)
+    }
+
+    /// Drop everything loaded for one account and stop what is still loading. Its notification
+    /// baselines go as well, so if it is added again it re-seeds silently.
+    private func forgetLoadedData(of id: Account.ID) {
         checksTask?.cancel()
         checksGeneration += 1
         repoFeedsTask?.cancel()
         repoFeedsGeneration += 1
         // A post-approve merge-readiness poll captured an `AccountItem` and API client that may
-        // belong to the account being removed; cancel it so it stops polling with (and holding)
-        // removed-account state. It nils itself only on normal completion, so nil it here.
+        // belong to this account; cancel it so it stops polling with (and holding) its state. It
+        // nils itself only on normal completion, so nil it here.
         mergeReadinessTask?.cancel()
         mergeReadinessTask = nil
-        sections = sections.map { section in
-            LoadedSection(
-                id: section.id,
-                title: section.title,
-                items: section.items.filter { $0.account.id != id },
-                kind: section.kind
-            )
-        }
+        sections = sections.map { section in section.filteringItems { $0.account.id != id } }
         notifications.removeAll { $0.account.id == id }
         prChecks = prChecks.filter { $0.key.accountID != id }
         prGates = prGates.filter { $0.key.accountID != id }
         prGateSeq = prGateSeq.filter { $0.key.accountID != id }
+        prHydrationMark = prHydrationMark.filter { $0.key.accountID != id }
+        prDiffStats = prDiffStats.filter { $0.key.accountID != id }
+        graphQLPausedUntil[id] = nil
         repoMergeInfo = repoMergeInfo.filter { !$0.key.hasPrefix("\(id)\n") }
         starredByAccount[id] = nil
         actionRuns.removeAll { $0.account.id == id }
         releases.removeAll { $0.account.id == id }
-        if accounts.isEmpty {
-            resetSignedOutState()
-        } else {
-            // Drop just this account's notification baselines so re-adding it re-seeds silently
-            // and the sets don't leak entries for a removed account.
-            pruneNotificationBaselines(accountID: id)
-            startPolling()
-        }
+        repoRefusals = repoRefusals.filter { $0.key.accountID != id }
+        pruneNotificationBaselines(accountID: id)
     }
 
     /// Sign out of every account at once.
     func signOutAll() {
+        cancelSignIn()
         for account in accounts {
             deleteToken(account.keychainKey)
         }
@@ -783,17 +810,21 @@ extension AppStore {
         prGates = [:]
         prGateSeq = [:]
         prHydrationMark = [:]
+        prDiffStats = [:]
+        graphQLPausedUntil = [:]
         repoMergeInfo = [:]
         starredByAccount = [:]
         actionRuns = []
         releases = []
+        missingWatchRepos = []
+        repoRefusals = [:]
         hasLoadedRepoFeeds = false
         hasLoaded = false
-        sessionExpired = false
-        expiredAccountID = nil
+        expiredAccountIDs = []
         rateLimitedUntil = nil
-        reauthStatus = .idle
+        endReconnect()
         lastErrorMessage = nil
+        actionError = nil
         // Reset every notification baseline so the next sign-in re-seeds silently instead of
         // firing a banner for every pre-existing item.
         resetNotificationBaselines()
@@ -826,6 +857,7 @@ extension AppStore {
             let user = try await api.currentUser()
             let account = Account(login: user.login, avatarURL: user.avatarURL, kind: .oauth, apiBaseURL: apiBaseURL)
             try storeToken(token, account.keychainKey)
+            forgetAccountReplaced(by: account)
             accounts.removeAll { $0.id == account.id }
             accounts.append(account)
             persistAccounts()

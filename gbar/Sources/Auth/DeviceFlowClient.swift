@@ -72,7 +72,14 @@ actor DeviceFlowClient {
                 "device_code": code.deviceCode,
                 "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
             ]
-            let (data, response) = try await post(url, form: body)
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await post(url, form: body)
+            } catch let error as URLError where error.code != .cancelled {
+                // A network blip. The code stays valid, and the user may already have entered it.
+                continue
+            }
             // A transient 5xx or a 429 (or a proxy's non-JSON body behind either) would fail the
             // decode and abort the whole sign-in — keep polling instead. The device-flow error
             // states (`authorization_pending`/`slow_down`/…) arrive as JSON on 200 or 4xx, so decode

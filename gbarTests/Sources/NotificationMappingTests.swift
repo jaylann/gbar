@@ -2,14 +2,27 @@ import XCTest
 @testable import gbar
 
 final class NotificationMappingTests: XCTestCase {
+    private func reason(_ raw: String) -> NotificationRow.Model.Reason {
+        NotificationRow.Model.reason(from: raw, subjectType: "PullRequest")
+    }
+
     func testReasonMapping() {
-        XCTAssertEqual(NotificationRow.Model.reason(from: "review_requested"), .reviewRequested)
-        XCTAssertEqual(NotificationRow.Model.reason(from: "mention"), .mention)
-        XCTAssertEqual(NotificationRow.Model.reason(from: "assign"), .assigned)
-        XCTAssertEqual(NotificationRow.Model.reason(from: "state_change"), .stateChange)
-        XCTAssertEqual(NotificationRow.Model.reason(from: "comment"), .commented)
+        XCTAssertEqual(reason("review_requested"), .reviewRequested)
+        XCTAssertEqual(reason("mention"), .mention)
+        XCTAssertEqual(reason("assign"), .assigned)
+        XCTAssertEqual(reason("state_change"), .stateChange)
+        XCTAssertEqual(reason("comment"), .commented)
+        XCTAssertEqual(reason("ci_activity").label, "CI activity")
         // Unknown reasons fall back to a comment rather than failing.
-        XCTAssertEqual(NotificationRow.Model.reason(from: "subscribed"), .commented)
+        XCTAssertEqual(reason("subscribed"), .commented)
+    }
+
+    /// Watching a repo's releases gives the reason "subscribed", which says nothing about the thread.
+    func testAReleaseIsNotAComment() {
+        let release = GitHubNotification.stub(id: "1", reason: "subscribed", type: "Release")
+        XCTAssertEqual(NotificationRow.Model(release).reason.label, "New release")
+        let mention = GitHubNotification.stub(id: "2", reason: "mention", type: "Release")
+        XCTAssertEqual(NotificationRow.Model(mention).reason, .mention, "a reason that says more wins")
     }
 
     func testSymbolMapping() {
@@ -86,9 +99,46 @@ final class NotificationMappingTests: XCTestCase {
         XCTAssertEqual(url.absoluteString, "https://github.com/octo/pulls/pull/3")
     }
 
-    func testHTMLURLIsNilWhenSubjectURLMissing() throws {
-        let notification = GitHubNotification.stub(id: "1", subjectURL: nil)
-        let api = try XCTUnwrap(URL(string: "https://api.github.com"))
-        XCTAssertNil(notification.htmlURL(apiBaseURL: api))
+    // MARK: - Threads without a page of their own
+
+    private func link(
+        type: String,
+        subjectURL: String? = nil,
+        api: String = "https://api.github.com"
+    ) throws
+    -> String? {
+        let notification = GitHubNotification.stub(id: "1", type: type, subjectURL: subjectURL)
+        return try notification.htmlURL(apiBaseURL: XCTUnwrap(URL(string: api)))?.absoluteString
+    }
+
+    /// GitHub names no URL for these, or an API URL with no page behind it: `/releases/<id>` is a
+    /// 404 on the web, only `/releases/tag/<tag>` works.
+    func testHTMLURLFallsBackToThePageThatListsTheSubject() throws {
+        let release = "https://api.github.com/repos/octo/repo/releases/123"
+        XCTAssertEqual(try link(type: "Release", subjectURL: release), "https://github.com/octo/repo/releases")
+        XCTAssertEqual(try link(type: "Release"), "https://github.com/octo/repo/releases")
+        XCTAssertEqual(try link(type: "CheckSuite"), "https://github.com/octo/repo/actions")
+        XCTAssertEqual(try link(type: "Discussion"), "https://github.com/octo/repo/discussions")
+    }
+
+    func testHTMLURLFallsBackToTheRepoWhenSubjectURLMissing() throws {
+        XCTAssertEqual(try link(type: "RepositoryVulnerabilityAlert"), "https://github.com/octo/repo")
+        XCTAssertEqual(try link(type: "PullRequest"), "https://github.com/octo/repo")
+        // A URL that isn't about a repo resource leads no further than the repo either.
+        XCTAssertEqual(
+            try link(type: "Something", subjectURL: "https://api.github.com/gists/1"),
+            "https://github.com/octo/repo"
+        )
+    }
+
+    func testFallbackLinksUseTheAccountsOwnHost() throws {
+        XCTAssertEqual(
+            try link(type: "CheckSuite", api: "https://ghe.example.com/api/v3"),
+            "https://ghe.example.com/octo/repo/actions"
+        )
+        XCTAssertEqual(
+            try link(type: "Discussion", api: "https://api.acme.ghe.com"),
+            "https://acme.ghe.com/octo/repo/discussions"
+        )
     }
 }

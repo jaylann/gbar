@@ -15,10 +15,21 @@ struct GitHubUser: Decodable, Hashable {
 struct SearchResponse: Decodable {
     let totalCount: Int
     let items: [SearchIssue]
+    let incompleteResults: Bool?
+    /// Whether GitHub left out organizations that want this token authorized for single sign-on.
+    /// Only the headers say so, so `GitHubClient` fills it in.
+    var hidesOrganizations = false
 
     enum CodingKeys: String, CodingKey {
         case totalCount = "total_count"
         case items
+        case incompleteResults = "incomplete_results"
+    }
+
+    /// The search ran out of time, and `items` is what it had found until then. A row missing from
+    /// it may well still match.
+    var isIncomplete: Bool {
+        incompleteResults ?? false
     }
 }
 
@@ -100,6 +111,9 @@ struct PullRequestDetail: Decodable {
     let createdAt: Date
     let updatedAt: Date?
     let head: Head
+    /// Changed lines, the `+42 −7` next to a PR.
+    let additions: Int?
+    let deletions: Int?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -115,6 +129,8 @@ struct PullRequestDetail: Decodable {
         case createdAt = "created_at"
         case updatedAt = "updated_at"
         case head
+        case additions
+        case deletions
     }
 }
 
@@ -197,6 +213,14 @@ struct CheckRunsResponse: Decodable {
     }
 }
 
+/// A commit's check runs, and whether that is all of them.
+struct CheckRunList {
+    let runs: [CheckRun]
+    /// There are more than we read. The missing ones can include a failure, so what's here must not
+    /// be taken for a pass (see `ciRollup`).
+    var isTruncated = false
+}
+
 /// One starred repository (`GET /user/starred`). We only need the `owner/name` slug — the
 /// starred set is a cross-cutting signal (which of my rows sit on a repo I star) plus a
 /// per-tab filter, not a browsable list.
@@ -214,8 +238,8 @@ struct StarredRepo: Decodable {
 /// `conclusion` is the outcome, populated only once `status == completed`.
 struct WorkflowRun: Decodable, Identifiable {
     let id: Int
-    /// The workflow's name (e.g. "CI"). Shown as the row's secondary identity.
-    let name: String
+    /// The workflow's name as GitHub sends it, which can be null. Read `name` instead.
+    let workflowName: String?
     /// GitHub's human title for the run (commit message / PR title). Falls back to `name` in the
     /// UI when absent so the row always has a title.
     let displayTitle: String?
@@ -231,9 +255,14 @@ struct WorkflowRun: Decodable, Identifiable {
     /// When the run actually began executing — preferred over `createdAt` for the duration.
     let runStartedAt: Date?
 
+    /// The workflow's name (e.g. "CI"). Shown as the row's secondary identity.
+    var name: String {
+        workflowName ?? "Workflow"
+    }
+
     enum CodingKeys: String, CodingKey {
         case id
-        case name
+        case workflowName = "name"
         case displayTitle = "display_title"
         case headBranch = "head_branch"
         case event
@@ -289,11 +318,15 @@ struct GitHubNotification: Decodable, Identifiable {
         let title: String
         let type: String
         let url: String?
+        /// The API URL of the newest comment, or of the subject itself while there is none. Editing
+        /// a comment moves the thread's `updated_at` but not this.
+        let latestCommentURL: String?
 
         enum CodingKeys: String, CodingKey {
             case title
             case type
             case url
+            case latestCommentURL = "latest_comment_url"
         }
     }
 

@@ -31,6 +31,8 @@ but aims broader — a *general* GitHub bar, not a PR-only viewer.
   Watchlist) feeds two tabs — GitHub Actions workflow runs (incl. non-PR / scheduled /
   manual runs) and a "what shipped" releases digest. The watchlist is the *only* scope for
   these per-repo surfaces, keeping the request fan-out bounded.
+- **Keyboard:** the menu works without a mouse — rows, tabs, search, refresh, Settings.
+  Approving and merging stay deliberate: no single key does either.
 - Configurable poll interval; menu-bar badge with counts.
 
 ### Backlog (post-v1)

@@ -3,8 +3,8 @@ import SwiftUI
 /// The workhorse list-row container. Every PR/issue/notification/check row and every
 /// tappable menu item composes from it, so hover + keyboard-focus feedback is defined
 /// once. Fills `Surface.rowHover` under the pointer and `Surface.selection` + a focus
-/// ring when keyboard-focused. Height and inner padding follow the ambient
-/// `DensityMode`. Motion respects Reduce Motion.
+/// ring when keyboard-focused. The highlight only fades (`Motion.hover`); the spring is
+/// reserved for the accessory, which moves. Motion respects Reduce Motion.
 struct HoverRow<Accessory: View, Content: View>: View {
     /// Driven by keyboard navigation (↑/↓). When true the row reads as "selected".
     var isFocused = false
@@ -25,7 +25,6 @@ struct HoverRow<Accessory: View, Content: View>: View {
     }
 
     @State private var isHovering = false
-    @Environment(\.density) private var density
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// Reveal the accessory under the pointer or when keyboard-focused, so it's reachable
@@ -43,34 +42,49 @@ struct HoverRow<Accessory: View, Content: View>: View {
                     // Cap the accessory's *layout* height to the row's content area so revealing
                     // 28pt icon buttons never grows a compact row (they overflow the cap by a
                     // couple of invisible points instead of pushing the list down).
-                        .frame(maxHeight: density.rowHeight - density.rowVerticalPadding * 2)
+                        .frame(maxHeight: Theme.Layout.rowMinHeight - Theme.Layout.rowVerticalPadding * 2)
                         .padding(.leading, Theme.Spacing.sm)
-                        // Slide in from the trailing edge as the content makes room, so the reveal
-                        // reads as one morph rather than a panel dropped on top of the text.
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                        // Travels its own width, in step with the content making room. The shorter
+                        // `Motion.reveal` drift would put it on top of the trailing details first.
+                        .transition(Motion.transition(
+                            reduceMotion, .move(edge: .trailing).combined(with: .opacity)
+                        ))
             }
         }
+        .animation(Motion.moving(reduceMotion, Motion.spring), value: accessoryVisible)
         .padding(.horizontal, Theme.Spacing.md)
-        .padding(.vertical, density.rowVerticalPadding)
-        .frame(minHeight: density.rowHeight, alignment: .leading)
+        .padding(.vertical, Theme.Layout.rowVerticalPadding)
+        .frame(minHeight: Theme.Layout.rowMinHeight, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(fill, in: RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous))
-        .overlay {
-            if isFocused {
-                RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
-                    .strokeBorder(Surface.focusRing, lineWidth: 1)
-            }
-        }
+        .background { RowHighlight(isFocused: isFocused, isHovering: isHovering) }
         .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous))
         .onHover { isHovering = $0 }
-        .animation(Motion.respecting(reduceMotion, Motion.spring), value: isHovering)
-        .animation(Motion.respecting(reduceMotion, Motion.spring), value: isFocused)
+        // A list closing a gap can slide this row under the pointer. Grouped, the row travels as
+        // one piece; otherwise its parts would follow the hover animations above instead.
+        .geometryGroup()
     }
 
     /// Skip the accessory slot entirely for the `EmptyView` convenience init, so plain rows
     /// never reserve space or jitter on hover.
     private var hasAccessory: Bool {
         Accessory.self != EmptyView.self
+    }
+}
+
+/// The fill and focus ring behind a row. Separate from `HoverRow` for a row that shows its inline
+/// controls instead: the keyboard selection has to stay visible on it.
+struct RowHighlight: View {
+    let isFocused: Bool
+    var isHovering = false
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
+            .fill(fill)
+            .strokeBorder(isFocused ? Surface.focusRing : .clear, lineWidth: 1)
+            .animation(Motion.respecting(reduceMotion, Motion.hover), value: isHovering)
+            .animation(Motion.respecting(reduceMotion, Motion.hover), value: isFocused)
     }
 
     private var fill: Color {

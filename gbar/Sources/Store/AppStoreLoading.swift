@@ -6,73 +6,103 @@ import Foundation
 extension AppStore {
     /// Load one account's sections + inbox off the main actor. Never throws — errors are
     /// captured into the returned value so the merge step can surface them coherently.
+    ///
+    /// Stops at the first failure that the remaining requests would only repeat (`endsLoad`): they
+    /// run one after the other, so an unreachable host would hold up every account for minutes.
+    /// What wasn't asked counts as failed, never as empty.
     nonisolated static func load(
         account: Account,
         api: GitHubAPI,
         queries: [SearchQuery.Section]
     ) async
     -> AccountLoad {
-        var sections: [String: [SearchIssue]] = [:]
-        var failures = LoadFailures()
+        var load = AccountLoad(account: account)
         for section in queries where section.isRunnable {
             do {
-                sections[section.id] = try await api.searchIssues(section.query)
+                load.sections[section.id] = try await api.searchIssues(section.query)
             } catch {
-                failures.classify(error, fallback: "Failed to load \(section.title).")
                 logFailure("search", account: account, error: error)
+                load.failures.classify(error, account: account, fallback: "Failed to load \(section.title).")
+                if load.failures.endsLoad { return load }
             }
         }
-        var notifications: [GitHubNotification] = []
-        var notificationsSucceeded = false
+        // Without a single saved query there is no search to go by, so the token gets the benefit of
+        // the doubt.
+        let isTokenAccepted = !load.sections.isEmpty || !queries.contains(where: \.isRunnable)
+        await loadInbox(into: &load, using: api, isTokenAccepted: isTokenAccepted)
+        if load.failures.endsLoad { return load }
+        await loadStarred(into: &load, using: api)
+        return load
+    }
+
+    /// `isTokenAccepted` says that this token gets answers elsewhere. Only then is a 403 about the
+    /// inbox. An IP allow list or a suspended user gets one for everything.
+    private nonisolated static func loadInbox(
+        into load: inout AccountLoad,
+        using api: GitHubAPI,
+        isTokenAccepted: Bool
+    ) async {
+        let startedAt = Date()
         do {
-            notifications = try await api.notifications()
-            notificationsSucceeded = true
+            load.notifications = try await api.notifications()
+            load.notificationsSucceeded = true
+            load.notificationsFetchedAt = startedAt
         } catch {
-            failures.classify(error, fallback: nil)
-            logFailure("notifications", account: account, error: error)
+            logFailure("notifications", account: load.account, error: error)
+            if isTokenAccepted, case .http(403) = error as? GitHubClient.ClientError {
+                // Not a failed refresh: this token can't read notifications and won't on the next
+                // poll either. The Inbox tab says so; everything else about the account works.
+                load.inboxForbidden = true
+            } else {
+                load.failures.classify(error, account: load.account, fallback: nil)
+            }
         }
-        // Starred is a decorative cross-tab signal — a failure here must never surface an error
-        // message (it's not a section the user asked for), only note auth/rate-limit and skip the set.
-        var starred: [String] = []
-        var starredSucceeded = false
+    }
+
+    /// Starred is a decorative cross-tab signal — a failure here must never surface an error
+    /// message (it's not a section the user asked for), only note auth/rate-limit and skip the set.
+    private nonisolated static func loadStarred(into load: inout AccountLoad, using api: GitHubAPI) async {
         do {
-            starred = try await api.starredRepos()
-            starredSucceeded = true
+            load.starred = try await api.starredRepos()
+            load.starredSucceeded = true
         } catch {
-            failures.noteDecorative(error)
-            logFailure("starred", account: account, error: error)
+            load.failures.noteDecorative(error)
+            logFailure("starred", account: load.account, error: error)
         }
-        return AccountLoad(
-            account: account,
-            sections: sections,
-            notifications: notifications,
-            notificationsSucceeded: notificationsSucceeded,
-            starred: starred,
-            starredSucceeded: starredSucceeded,
-            sessionExpired: failures.sessionExpired,
-            errorMessage: failures.message,
-            rateLimitedUntil: failures.rateLimitedUntil
-        )
     }
 
     /// Accumulates the failure signals from one account's load — expired session, a friendly
     /// message, and a rate-limit reset — so the load helpers can fold each caught error in.
     struct LoadFailures {
+        /// The token was rejected, or there is none.
         var sessionExpired = false
+        /// The host didn't answer: offline, a dead VPN, a timeout.
+        var isUnreachable = false
         var message: String?
+        /// When access is expected back after a rate limit. The poll loop backs off to the latest
+        /// such time across accounts. nil when nothing was rate-limited this poll.
         var rateLimitedUntil: Date?
 
-        /// Fold one failure in: a 401 flags the expired session; a rate limit records the reset;
-        /// otherwise apply `fallback` (a `nil` fallback is the inbox case — don't clobber a more
-        /// important section error already set this pass).
-        mutating func classify(_ error: Error, fallback: String?) {
+        /// Whether every further request for the account would fail the same way. After repeated
+        /// 401s GitHub also locks out the user's valid credentials for a while.
+        var endsLoad: Bool {
+            sessionExpired || isUnreachable
+        }
+
+        /// Fold one failure in: a 401 flags the expired session; a transport error the unreachable
+        /// host; a rate limit records the reset; otherwise apply `fallback` (a `nil` fallback is
+        /// the inbox case — don't clobber a more important section error already set this pass).
+        mutating func classify(_ error: Error, account: Account, fallback: String?) {
             switch error as? GitHubClient.ClientError {
             case .http(401):
                 sessionExpired = true
-                message = "Session expired — reconnect in Settings."
+                message = AuthErrorCopy.sessionExpired
             case let .rateLimited(until):
-                rateLimitedUntil = until ?? Date().addingTimeInterval(60)
+                rateLimitedUntil = until ?? Date().addingTimeInterval(AppStore.defaultBackOff)
                 if message == nil { message = AuthErrorCopy.rateLimitMessage(until: until) }
+            case nil where error is URLError:
+                isUnreachable = true
+                message = AuthErrorCopy.unreachable(account.apiBaseURL)
             default:
                 if let fallback {
                     message = fallback
@@ -86,7 +116,8 @@ extension AppStore {
         mutating func noteDecorative(_ error: Error) {
             switch error as? GitHubClient.ClientError {
             case .http(401): sessionExpired = true
-            case let .rateLimited(until): rateLimitedUntil = until ?? Date().addingTimeInterval(60)
+            case let .rateLimited(until):
+                rateLimitedUntil = until ?? Date().addingTimeInterval(AppStore.defaultBackOff)
             default: break
             }
         }
@@ -98,8 +129,10 @@ extension AppStore {
     }
 
     /// Hydrate one PR: fetch its detail (once), then best-effort its check runs and reviews,
-    /// and derive the action gate. Never throws — a failed detail fetch yields an empty
-    /// `PRState` so the row stays optimistic (buttons show as they did before hydration).
+    /// and derive the action gate. Throws on a rate limit only: then half an answer would be worse
+    /// than what's already known, and the caller has to stop asking. Any other failed detail fetch
+    /// yields an empty `PRState` so the row stays optimistic (buttons show as they did before
+    /// hydration).
     /// `mergeInfo` is the viewer's repo merge signals (push access + allowed strategies), or
     /// nil when not yet hydrated. Set `includeChecks: false` for a gate-only refresh (e.g. after
     /// an approval, where CI can't have changed) to skip the extra check-runs request.
@@ -109,15 +142,18 @@ extension AppStore {
         mergeInfo: RepoMergeInfo?,
         using api: GitHubAPI,
         includeChecks: Bool = true
-    ) async
+    ) async throws
     -> PRState {
         let repo = item.repositorySlug
-        guard let detail = try? await api.pullRequest(repo: repo, number: item.number) else {
+        let detail = try await GitHubClient.unlessLimited {
+            try await api.pullRequest(repo: repo, number: item.number)
+        }
+        guard let detail else {
             Log.network.debug("pr detail skip #\(item.number, privacy: .public)")
             return PRState(checks: nil, gate: nil, head: nil)
         }
         let checks = includeChecks
-            ? await fetchChecks(
+            ? try await fetchChecks(
                 repo: repo,
                 ref: detail.head.sha,
                 branch: detail.head.ref,
@@ -132,55 +168,57 @@ extension AppStore {
         let reviews: [PullRequestReview] = if isOwnPR {
             []
         } else {
-            await (try? api.reviews(repo: repo, number: item.number)) ?? []
+            try await GitHubClient.unlessLimited {
+                try await api.reviews(repo: repo, number: item.number)
+            } ?? []
         }
         let gate = deriveGate(detail: detail, reviews: reviews, login: login, mergeInfo: mergeInfo)
-        return PRState(checks: checks, gate: gate, head: detail.head)
+        return PRState(checks: checks, gate: gate, head: detail.head, diff: detail.diffStat)
     }
 
     /// Re-fetch just a PR's check-runs against a known head sha, reusing an already-derived gate.
     /// Used when a poll finds the PR unchanged (`updated_at` didn't advance) so the detail+reviews
     /// refetch is skipped — but CI can still flip on the same commit (a re-run), so the check-runs
-    /// are always re-read to keep the pass/fail banner honest. Never throws; a failed checks fetch
-    /// yields a `nil` checks (dot cleared, baseline preserved), matching `fetchPRState`.
+    /// are always re-read to keep the pass/fail banner honest. Throws on a rate limit only; any other
+    /// failed checks fetch yields a `nil` checks (dot cleared, baseline preserved), matching
+    /// `fetchPRState`.
     nonisolated static func fetchChecksState(
         repo: String,
         number: Int,
         head: PullRequestDetail.Head,
         cachedGate: PRGate,
         using api: GitHubAPI
-    ) async
+    ) async throws
     -> PRState {
-        let checks = await fetchChecks(repo: repo, ref: head.sha, branch: head.ref, number: number, using: api)
+        let checks = try await fetchChecks(repo: repo, ref: head.sha, branch: head.ref, number: number, using: api)
         return PRState(checks: checks, gate: cachedGate, head: head)
     }
 
     /// Map a PR's check runs (at `ref`) to a `PRChecks`, or nil if it has no checks or the fetch
-    /// fails. `branch` labels the check rows; `number` is only for the skip log line.
+    /// fails for any reason but a rate limit. `branch` labels the check rows; `number` is only for
+    /// the skip log line.
     private nonisolated static func fetchChecks(
         repo: String,
         ref: String,
         branch: String,
         number: Int,
         using api: GitHubAPI
-    ) async
+    ) async throws
     -> PRChecks? {
-        do {
-            let runs = try await api.checkRuns(repo: repo, ref: ref)
-            return checksModel(from: runs, repo: repo, branch: branch)
-        } catch {
-            Log.network
-                .debug("ci skip #\(number, privacy: .public): \(error.localizedDescription, privacy: .public)")
+        let list = try await GitHubClient.unlessLimited { try await api.checkRuns(repo: repo, ref: ref) }
+        guard let list else {
+            Log.network.debug("ci skip #\(number, privacy: .public)")
             return nil
         }
+        return checksModel(from: list, repo: repo, branch: branch)
     }
 
     /// Roll a set of already-fetched check runs into a `PRChecks`, or nil when the PR has none.
     /// Pure — shared by the REST `fetchChecks` and the GraphQL batch path (`state(from:)`), so both
     /// derive the CI status and rows identically.
-    nonisolated static func checksModel(from runs: [CheckRun], repo: String, branch: String) -> PRChecks? {
-        guard let status = runs.ciRollup else { return nil }
-        let models = runs.map { $0.checkRowModel(repo: repo, branch: branch) }
+    nonisolated static func checksModel(from list: CheckRunList, repo: String, branch: String) -> PRChecks? {
+        guard let status = list.ciRollup else { return nil }
+        let models = list.runs.map { $0.checkRowModel(repo: repo, branch: branch) }
         return PRChecks(status: status, checks: models)
     }
 
@@ -190,11 +228,12 @@ extension AppStore {
     /// viewer's own PR reviews are ignored (Approve is hidden in the row anyway), matching
     /// `fetchPRState`, so `alreadyApproved` never reads a self-approval.
     nonisolated static func state(from bundle: PullRequestBundle, login: String, repo: String) -> PRState {
-        let checks = checksModel(from: bundle.checkRuns, repo: repo, branch: bundle.detail.head.ref)
+        let checkRuns = CheckRunList(runs: bundle.checkRuns, isTruncated: bundle.checksTruncated)
+        let checks = checksModel(from: checkRuns, repo: repo, branch: bundle.detail.head.ref)
         let isOwnPR = bundle.detail.user?.login.lowercased() == login.lowercased()
         let reviews = isOwnPR ? [] : bundle.reviews
         let gate = deriveGate(detail: bundle.detail, reviews: reviews, login: login, mergeInfo: bundle.mergeInfo)
-        return PRState(checks: checks, gate: gate, head: bundle.detail.head)
+        return PRState(checks: checks, gate: gate, head: bundle.detail.head, diff: bundle.detail.diffStat)
     }
 
     /// Derive the action gate from PR detail + reviews. Pure so it's unit-testable.
@@ -236,5 +275,13 @@ extension AppStore {
             mergeable: mergeable,
             allowedMergeMethods: mergeInfo?.allowedMethods ?? MergeMethod.allCases
         )
+    }
+}
+
+extension PullRequestDetail {
+    /// The changed lines, nil when GitHub left either number out.
+    var diffStat: PRDiffStat? {
+        guard let additions, let deletions else { return nil }
+        return PRDiffStat(additions: additions, deletions: deletions)
     }
 }

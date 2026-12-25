@@ -243,7 +243,10 @@ final class AppStoreNotificationTests: XCTestCase {
         await store.refresh() // seed
 
         var next = FakeGitHubAPI()
-        next.notificationsResult = [.stub(id: "1"), .stub(id: "2", title: "Fresh thread")]
+        next.notificationsResult = [
+            .stub(id: "2", title: "Fresh thread", updatedAt: "2026-01-01T00:05:00Z"),
+            .stub(id: "1"),
+        ]
         store.makeAPI = { [next] _, _ in next }
         await store.refresh()
 

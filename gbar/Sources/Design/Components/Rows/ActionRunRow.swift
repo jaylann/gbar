@@ -24,44 +24,19 @@ struct ActionRunRow: View {
     let model: Model
 
     var body: some View {
-        HStack(alignment: .center, spacing: Theme.Spacing.sm) {
-            CIStatusIndicator(status: model.status)
-                .frame(width: 16)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(model.title)
-                    .font(Theme.Typography.rowTitle)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                metaLine
-            }
-
-            Spacer(minLength: Theme.Spacing.sm)
-
-            if let duration = model.duration {
-                Text(duration)
-                    .font(Theme.Typography.mono)
-                    .foregroundStyle(.secondary)
-            }
-        }
+        RowScaffold(
+            title: model.title,
+            meta: meta,
+            icon: { CIStatusIndicator(status: model.status) },
+            trailing: { DurationText(model.duration) }
+        )
     }
 
-    private var metaLine: some View {
-        HStack(spacing: Theme.Spacing.xs) {
-            StarMarker(isStarred: model.isStarred)
-            Text(model.repo)
-            Text(model.workflow)
-            if let branch = model.branch {
-                Text("· \(branch)")
-                    .font(Theme.Typography.mono)
-                    .foregroundStyle(Theme.Palette.link)
-            }
-            Text("· \(model.event)")
-            Text("· \(model.date.compactAgo())")
-        }
-        .font(Theme.Typography.caption)
-        .foregroundStyle(.secondary)
-        .lineLimit(1)
+    private var meta: MetaLine {
+        var items: [MetaLine.Item] = [.repo(model.repo), .text(model.workflow)]
+        if let branch = model.branch { items.append(.ref(branch)) }
+        items += [.text(model.event), .age(model.date)]
+        return MetaLine(isStarred: model.isStarred, items: items)
     }
 }
 

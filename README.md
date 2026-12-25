@@ -129,6 +129,10 @@ Poll interval and a menu-bar badge with live counts.
 </tr>
 </table>
 
+**Keyboard:** in the open menu, `↑` `↓` walk through the rows and `Return` opens one in the
+browser. `⌘1`-`⌘5` switch tabs, `⌘F` searches, `⌘R` refreshes, `⌘,` opens Settings, and
+`Esc` closes one thing at a time.
+
 See [`docs/PRODUCT.md`](docs/PRODUCT.md) for the full scope and roadmap.
 
 ## Install
@@ -164,7 +168,7 @@ once, or skip that and use a personal access token. Full walkthrough:
 
 ## Stack
 
-SwiftUI (`MenuBarExtra`, `LSUIElement` agent) · macOS 14+ · Swift 6 (strict
+SwiftUI in an `NSPopover` (`LSUIElement` agent) · macOS 14+ · Swift 6 (strict
 concurrency) · [Tuist](https://tuist.dev) · SwiftFormat + SwiftLint · `just`.
 
 ## Conventions

@@ -10,6 +10,8 @@ struct NotificationRow: View {
             case mention
             case assigned
             case stateChange
+            case ciActivity
+            case released
             case commented
 
             var label: String {
@@ -18,6 +20,8 @@ struct NotificationRow: View {
                 case .mention: "Mentioned you"
                 case .assigned: "Assigned to you"
                 case .stateChange: "State changed"
+                case .ciActivity: "CI activity"
+                case .released: "New release"
                 case .commented: "New comment"
                 }
             }
@@ -36,33 +40,24 @@ struct NotificationRow: View {
     let model: Model
 
     var body: some View {
-        HStack(alignment: .center, spacing: Theme.Spacing.sm) {
-            Image(systemName: model.symbol)
-                .font(Theme.Typography.caption)
-                .foregroundStyle(model.isUnread ? Theme.Palette.link : .secondary)
-                .frame(width: 16)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(model.title)
-                    .font(Theme.Typography.rowTitle.weight(model.isUnread ? .semibold : .regular))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                HStack(spacing: Theme.Spacing.xs) {
-                    StarMarker(isStarred: model.isStarred)
-                    Text(model.reason.label)
-                    Text("· \(model.repo)").font(Theme.Typography.mono)
-                    Text("· \(model.date.compactAgo())")
+        RowScaffold(
+            title: model.title,
+            isEmphasized: model.isUnread,
+            meta: MetaLine(isStarred: model.isStarred, items: [
+                .text(model.reason.label),
+                .repo(model.repo),
+                .age(model.date),
+            ]),
+            icon: {
+                Image(systemName: model.symbol)
+                    .foregroundStyle(model.isUnread ? Theme.Palette.link : .secondary)
+            },
+            trailing: {
+                if model.isUnread {
+                    UnseenDot(isUnseen: true)
                 }
-                .font(Theme.Typography.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
             }
-
-            Spacer(minLength: Theme.Spacing.sm)
-            if model.isUnread {
-                UnseenDot(isUnseen: true)
-            }
-        }
+        )
     }
 }
 

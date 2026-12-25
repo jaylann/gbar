@@ -4,7 +4,7 @@ import SwiftUI
 /// compact header with the popover's `InlineTabBar` switching between four focused panes —
 /// **Accounts** (add via device flow or PAT, per-account Enterprise host, remove one or all),
 /// **Queries** (edit the menu's saved-search sections), **Watchlist** (the repos the
-/// Actions/Releases tabs cover), and **General** (background refresh cadence, notification
+/// CI/Releases tabs cover), and **General** (background refresh cadence, notification
 /// preferences, build info). See docs/PRODUCT.md.
 ///
 /// Hosted in a `.hiddenTitleBar` `Window` (not a `Settings` scene) so `Surface.canvas` fills the
@@ -14,7 +14,7 @@ struct SettingsView: View {
 
     @State private var tab: Tab = .accounts
 
-    private enum Tab: Hashable {
+    private enum Tab: Hashable, CaseIterable {
         case accounts
         case queries
         case watchlist
@@ -25,11 +25,13 @@ struct SettingsView: View {
         VStack(spacing: 0) {
             header
             Divider()
-            pane
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            // The same soft switch as the popover's tabs. It keeps the panes alive, so a running
+            // sign-in or a half-typed field is still there after a look at another tab.
+            TabPager(tabs: Tab.allCases, selection: tab) { pane($0) }
         }
         .frame(width: Theme.Layout.settingsWidth, height: Theme.Layout.settingsHeight)
         .background(Surface.canvas)
+        .gbTooltipHost()
         // Owns the whole agent-app activation lifecycle for this window: promote to a
         // regular app + make the window key+main so its text fields accept clicks and
         // typing, then demote back to a no-Dock-icon agent when it actually closes.
@@ -60,7 +62,7 @@ struct SettingsView: View {
     }
 
     @ViewBuilder
-    private var pane: some View {
+    private func pane(_ tab: Tab) -> some View {
         switch tab {
         case .accounts: AccountsPane(store: store)
         case .queries: QueriesPane(store: store)

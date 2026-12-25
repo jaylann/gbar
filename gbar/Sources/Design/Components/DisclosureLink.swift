@@ -11,7 +11,7 @@ struct DisclosureLink: View {
 
     var body: some View {
         Button {
-            withAnimation(Motion.respecting(reduceMotion, Motion.spring)) { isExpanded.toggle() }
+            withAnimation(Motion.moving(reduceMotion, Motion.spring)) { isExpanded.toggle() }
         } label: {
             HStack(spacing: Theme.Spacing.xs) {
                 Image(systemName: "chevron.right")

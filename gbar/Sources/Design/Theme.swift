@@ -42,13 +42,25 @@ extension Color {
 /// type. Functional dev-tool look — no gradients, no decoration. State colors follow
 /// GitHub's Primer semantics as deep/rich appearance-adaptive tones; only the amber
 /// brand accent is a fixed hex. Interaction surfaces live in `Surface`, motion in
-/// `Motion`, row density in `DensityMode`.
+/// `Motion`.
 enum Theme {
     // MARK: - Palette
 
     enum Palette {
-        /// gbar brand accent — the one fixed brand color.
+        /// gbar brand accent — the one fixed brand color. For fills and tints only: on white it
+        /// reaches 2.7:1, too little for text (`accentText`) and for small shapes (`accentGlyph`).
         static let accent = Color(hex: "E8843C")
+
+        /// The accent as text. A deeper amber in light mode (5.3:1 on white, 4.7:1 on an
+        /// accent-tinted chip); dark mode keeps the brand tone (6.5:1).
+        static let accentText = Color(light: "AE4F0C", dark: "E8843C")
+
+        /// The accent as a small shape: a star, an underline. Closer to the brand tone than
+        /// `accentText`, because shapes need 3:1, not 4.5:1 (3.4:1 on white, 6.5:1 in dark mode).
+        static let accentGlyph = Color(light: "D66F1C", dark: "E8843C")
+
+        /// Text and glyphs on an `accent` fill, in both appearances (6.8:1; white is 2.7:1).
+        static let onAccent = Color(hex: "1F1206")
 
         // GitHub-convention issue/PR state colors, as deep/rich appearance-adaptive
         // tones (Primer-style) rather than the too-bright stock system colors.
@@ -105,6 +117,12 @@ enum Theme {
         static let popoverMaxHeight: CGFloat = 720
         /// Signed-in floor so the popover doesn't collapse between refreshes.
         static let popoverMinHeight: CGFloat = 560
+        /// A list row's floor and its inner vertical padding. A two-line row is taller than the
+        /// floor; it only matters for one-line rows.
+        static let rowMinHeight: CGFloat = 32
+        static let rowVerticalPadding: CGFloat = Spacing.xs
+        /// The leading icon column every list row shares, so titles line up across row types.
+        static let rowIconWidth: CGFloat = 16
         /// The fixed Settings window size (shared by every pane's preview).
         static let settingsWidth: CGFloat = 500
         static let settingsHeight: CGFloat = 560
@@ -115,6 +133,9 @@ enum Theme {
 #Preview("Theme tokens") {
     let states: [(String, Color)] = [
         ("accent", Theme.Palette.accent),
+        ("accentText", Theme.Palette.accentText),
+        ("accentGlyph", Theme.Palette.accentGlyph),
+        ("onAccent", Theme.Palette.onAccent),
         ("open", Theme.Palette.open),
         ("merged", Theme.Palette.merged),
         ("closed", Theme.Palette.closed),

@@ -8,8 +8,14 @@ name: ci
 # signing (CODE_SIGN_IDENTITY = -) needs no secrets on CI, and the public repo gets free
 # macOS-runner minutes.
 #
-# tuist + typos install via mise so CI runs the exact versions pinned in .mise.toml
-# (mise-action caches them). swiftformat/swiftlint/just come from Homebrew.
+# release-build runs the release's own packaging script on the release's own image. Without it,
+# anything only Xcode 26, the Release configuration or make-dmg.sh trips over shows up after
+# the promotion to `main`, when the tag is already public.
+#
+# The branch ruleset requires the job names lint, build and test: don't rename them.
+#
+# tuist, swiftformat, swiftlint and typos install via mise so CI runs the exact versions
+# pinned in .mise.toml (mise-action caches them). just comes from Homebrew.
 
 on:
   pull_request:
@@ -32,9 +38,9 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       - uses: jdx/mise-action@e6a8b3978addb5a52f2b4cd9d91eafa7f0ab959d # v4.2.0
         with:
-          install_args: tuist typos
-      - name: Install lint tools
-        run: brew install swiftformat swiftlint just
+          install_args: tuist swiftformat swiftlint typos
+      - name: Install tools
+        run: brew install just
       - name: Generate project
         run: just gen
       - name: Lint checks
@@ -69,6 +75,33 @@ jobs:
         run: just build
       - name: Launch smoke test
         run: ./scripts/smoke-test.sh
+
+  release-build:
+    # Same image and default Xcode as release.yml's dmg job; keep the two in step.
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: jdx/mise-action@e6a8b3978addb5a52f2b4cd9d91eafa7f0ab959d # v4.2.0
+        with:
+          install_args: tuist
+      - name: Install tools
+        run: brew install just
+      # make-dmg.sh builds into build/, not Derived/. Own key: the other jobs' cache comes from
+      # an older macOS and Xcode.
+      - name: Cache SPM & Tuist
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: |
+            build/SourcePackages
+            ~/Library/Caches/tuist
+          key: ${{ runner.os }}-release-spm-${{ hashFiles('Project.swift', 'Tuist/**') }}
+          restore-keys: |
+            ${{ runner.os }}-release-spm-
+      - name: Build DMG (Release, ad-hoc signed)
+        run: just dmg
+      - name: Launch smoke test
+        run: ./scripts/smoke-test.sh dist/gbar-*.dmg
 
   test:
     runs-on: macos-15

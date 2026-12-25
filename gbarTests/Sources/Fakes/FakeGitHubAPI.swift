@@ -15,11 +15,13 @@ final class CallRecorder: @unchecked Sendable {
         let repo: String
         let number: Int
         let method: MergeMethod
+        /// The head commit the merge was pinned to, if any.
+        var sha: String?
     }
 
     private let lock = NSLock()
     private var _markedThreadIDs: [String] = []
-    private var _markAllCount = 0
+    private var _markAllDates: [Date] = []
     private var _approvals: [Approve] = []
     private var _merges: [Merge] = []
     private var _searchCount = 0
@@ -27,6 +29,18 @@ final class CallRecorder: @unchecked Sendable {
     private var _pullRequestCount = 0
     private var _checkRunsCount = 0
     private var _batchCount = 0
+    private var _inboxCount = 0
+    private var _starredCount = 0
+    private var _feedRepos: [String] = []
+
+    /// The repo of every `workflowRuns` and `releases` call, in call order.
+    var feedRepos: [String] {
+        lock.withLock { _feedRepos }
+    }
+
+    func recordFeed(repo: String) {
+        lock.withLock { _feedRepos.append(repo) }
+    }
 
     /// Total `pullRequest` calls received — lets a test assert the post-approve poll retried.
     var pullRequestCount: Int {
@@ -60,7 +74,12 @@ final class CallRecorder: @unchecked Sendable {
 
     /// Number of `markAllNotificationsRead` (bulk) calls received.
     var markAllCount: Int {
-        lock.withLock { _markAllCount }
+        lock.withLock { _markAllDates.count }
+    }
+
+    /// The `lastReadAt` each `markAllNotificationsRead` call carried, in call order.
+    var markAllDates: [Date] {
+        lock.withLock { _markAllDates }
     }
 
     var approvals: [Approve] {
@@ -69,6 +88,24 @@ final class CallRecorder: @unchecked Sendable {
 
     var merges: [Merge] {
         lock.withLock { _merges }
+    }
+
+    /// Total `notifications` and `starredRepos` calls received — lets a test assert that a load
+    /// stopped before reaching them.
+    var inboxCount: Int {
+        lock.withLock { _inboxCount }
+    }
+
+    var starredCount: Int {
+        lock.withLock { _starredCount }
+    }
+
+    func recordInbox() {
+        lock.withLock { _inboxCount += 1 }
+    }
+
+    func recordStarred() {
+        lock.withLock { _starredCount += 1 }
     }
 
     /// Total `searchIssues` calls received — lets a test assert a refresh ran as a single wave.
@@ -84,16 +121,16 @@ final class CallRecorder: @unchecked Sendable {
         lock.withLock { _markedThreadIDs.append(threadID) }
     }
 
-    func recordMarkAll() {
-        lock.withLock { _markAllCount += 1 }
+    func recordMarkAll(lastReadAt: Date) {
+        lock.withLock { _markAllDates.append(lastReadAt) }
     }
 
     func recordApprove(repo: String, number: Int, body: String?) {
         lock.withLock { _approvals.append(Approve(repo: repo, number: number, body: body)) }
     }
 
-    func recordMerge(repo: String, number: Int, method: MergeMethod) {
-        lock.withLock { _merges.append(Merge(repo: repo, number: number, method: method)) }
+    func recordMerge(_ merge: Merge) {
+        lock.withLock { _merges.append(merge) }
     }
 
     /// Seed a sequence of PR details drained one-per-call by `pullRequest`, so a test can model
@@ -119,8 +156,12 @@ final class CallRecorder: @unchecked Sendable {
 struct FakeGitHubAPI: GitHubAPI {
     /// Results keyed by exact query string.
     var resultsByQuery: [String: [SearchIssue]] = [:]
+    /// Queries that throw instead, keyed by exact query string — the others still succeed.
+    var errorsByQuery: [String: Error] = [:]
     /// Result returned when a query has no explicit stub.
     var defaultResult: [SearchIssue] = []
+    /// Whether every search answer says that it leaves out single sign-on organizations.
+    var hidesOrganizations = false
     /// Result returned from `notifications()`.
     var notificationsResult: [GitHubNotification] = []
     /// When set, every call throws this error instead of returning results.
@@ -144,6 +185,10 @@ struct FakeGitHubAPI: GitHubAPI {
     /// When set, `checkRuns` throws this — simulates a transient CI-fetch failure while the PR
     /// still loads into its section (so its CI baseline must be preserved, not wiped).
     var checkRunsError: Error?
+    /// When set, `pullRequest` / `repository` throw this — the per-PR REST path fails while the
+    /// lists still load.
+    var pullRequestError: Error?
+    var repositoryError: Error?
     /// When set, `pullRequestBatch` throws this — simulates the GraphQL path being unavailable
     /// (a GHE server missing a field, a transport error) so the store's REST fallback is testable.
     var batchError: Error?
@@ -153,6 +198,8 @@ struct FakeGitHubAPI: GitHubAPI {
     var batchOmittedRefs: Set<PRRef> = []
     /// Returned by `currentUser()` — the account a token resolves to when validated/added.
     var currentUserResult = GitHubUser(login: "octocat", avatarURL: nil)
+    /// Runs while `currentUser()` is being answered, so a test can change something in between.
+    var duringCurrentUser: (@Sendable () async -> Void)?
     /// Returned by `starredRepos()` — the `owner/name` slugs the account has starred.
     var starredResult: [String] = []
     /// When set, only `starredRepos()` throws — lets tests exercise the best-effort guarantee
@@ -164,34 +211,47 @@ struct FakeGitHubAPI: GitHubAPI {
     /// Returned by `releases(repo:)`, keyed by exact slug (falling back to the default).
     var releasesByRepo: [String: [Release]] = [:]
     var releasesResult: [Release] = []
+    /// Repos whose runs and releases both throw, keyed by exact slug.
+    var feedErrorsByRepo: [String: Error] = [:]
+    /// When set, only `workflowRuns` throws this.
+    var workflowRunsError: Error?
+    /// Run while the request is under way, so a test can change things underneath it.
+    var duringSearch: (@Sendable () async -> Void)?
+    var duringPullRequest: (@Sendable () async -> Void)?
+    var duringMarkAll: (@Sendable () async -> Void)?
 
     func currentUser() async throws -> GitHubUser {
+        await duringCurrentUser?()
         if let error {
             throw error
         }
         return currentUserResult
     }
 
-    func searchIssues(_ query: String) async throws -> [SearchIssue] {
+    func searchIssues(_ query: String) async throws -> SearchResponse {
         recorder.recordSearch()
-        if let error {
+        await duringSearch?()
+        if let error = errorsByQuery[query] ?? error {
             throw error
         }
-        return resultsByQuery[query] ?? defaultResult
+        return .stub(resultsByQuery[query] ?? defaultResult, hidesOrganizations: hidesOrganizations)
     }
 
     /// Returns the injected PR detail and check runs; CI hydration tests rely on these
-    /// succeeding, so neither endpoint throws unless a global `error` is set elsewhere.
+    /// succeeding, so neither endpoint throws unless its own error is set.
     func pullRequest(repo _: String, number _: Int) async throws -> PullRequestDetail {
-        recorder.nextPullRequest() ?? pullRequestResult
+        let queued = recorder.nextPullRequest()
+        await duringPullRequest?()
+        if let pullRequestError { throw pullRequestError }
+        return queued ?? pullRequestResult
     }
 
-    func checkRuns(repo _: String, ref _: String) async throws -> [CheckRun] {
+    func checkRuns(repo _: String, ref _: String) async throws -> CheckRunList {
         recorder.recordCheckRuns()
         if let checkRunsError {
             throw checkRunsError
         }
-        return checkRunsResult
+        return CheckRunList(runs: checkRunsResult)
     }
 
     func reviews(repo _: String, number _: Int) async throws -> [PullRequestReview] {
@@ -222,7 +282,7 @@ struct FakeGitHubAPI: GitHubAPI {
     }
 
     func repository(repo _: String) async throws -> RepositoryInfo {
-        if let error { throw error }
+        if let error = repositoryError ?? error { throw error }
         return repositoryResult
     }
 
@@ -234,8 +294,8 @@ struct FakeGitHubAPI: GitHubAPI {
     }
 
     /// Records the merge, then throws `error` if one is injected so error paths are testable.
-    func mergePullRequest(repo: String, number: Int, method: MergeMethod) async throws {
-        recorder.recordMerge(repo: repo, number: number, method: method)
+    func mergePullRequest(repo: String, number: Int, method: MergeMethod, sha: String?) async throws {
+        recorder.recordMerge(.init(repo: repo, number: number, method: method, sha: sha))
         if let error { throw error }
         if let actionError { throw actionError }
     }
@@ -249,13 +309,15 @@ struct FakeGitHubAPI: GitHubAPI {
 
     /// Records the bulk mark-all call, then throws `error`/`actionError` if injected so the
     /// store's failure path (items retained, error surfaced) is testable.
-    func markAllNotificationsRead() async throws {
-        recorder.recordMarkAll()
+    func markAllNotificationsRead(lastReadAt: Date) async throws {
+        recorder.recordMarkAll(lastReadAt: lastReadAt)
+        await duringMarkAll?()
         if let error { throw error }
         if let actionError { throw actionError }
     }
 
     func notifications() async throws -> [GitHubNotification] {
+        recorder.recordInbox()
         if let error = notificationsError ?? error {
             throw error
         }
@@ -263,6 +325,7 @@ struct FakeGitHubAPI: GitHubAPI {
     }
 
     func starredRepos() async throws -> [String] {
+        recorder.recordStarred()
         if let error = starredError ?? error {
             throw error
         }
@@ -270,14 +333,16 @@ struct FakeGitHubAPI: GitHubAPI {
     }
 
     func workflowRuns(repo: String) async throws -> [WorkflowRun] {
-        if let error {
+        recorder.recordFeed(repo: repo)
+        if let error = feedErrorsByRepo[repo] ?? workflowRunsError ?? error {
             throw error
         }
         return workflowRunsByRepo[repo] ?? workflowRunsResult
     }
 
     func releases(repo: String) async throws -> [Release] {
-        if let error {
+        recorder.recordFeed(repo: repo)
+        if let error = feedErrorsByRepo[repo] ?? error {
             throw error
         }
         return releasesByRepo[repo] ?? releasesResult
@@ -316,8 +381,8 @@ actor GatedGitHubAPI: GitHubAPI {
         releaseGate = nil
     }
 
-    func searchIssues(_: String) async throws -> [SearchIssue] {
-        searchResult
+    func searchIssues(_: String) async throws -> SearchResponse {
+        .stub(searchResult)
     }
 
     func pullRequest(repo _: String, number _: Int) async throws -> PullRequestDetail {
@@ -344,9 +409,9 @@ actor GatedGitHubAPI: GitHubAPI {
         }
     }
 
-    func checkRuns(repo _: String, ref _: String) async throws -> [CheckRun] {
+    func checkRuns(repo _: String, ref _: String) async throws -> CheckRunList {
         await enterGateAndWait()
-        return checkRunsResult
+        return CheckRunList(runs: checkRunsResult)
     }
 
     /// GraphQL batch path — blocks in the same gate as `checkRuns` so the sign-out-during-hydration
@@ -373,7 +438,7 @@ actor GatedGitHubAPI: GitHubAPI {
         throw Unstubbed.notImplemented
     }
 
-    func mergePullRequest(repo _: String, number _: Int, method _: MergeMethod) async throws {
+    func mergePullRequest(repo _: String, number _: Int, method _: MergeMethod, sha _: String?) async throws {
         throw Unstubbed.notImplemented
     }
 
@@ -381,7 +446,7 @@ actor GatedGitHubAPI: GitHubAPI {
         throw Unstubbed.notImplemented
     }
 
-    func markAllNotificationsRead() async throws {
+    func markAllNotificationsRead(lastReadAt _: Date) async throws {
         throw Unstubbed.notImplemented
     }
 
@@ -399,6 +464,18 @@ actor GatedGitHubAPI: GitHubAPI {
 
     func releases(repo _: String) async throws -> [Release] {
         []
+    }
+}
+
+extension SearchResponse {
+    /// A complete answer holding `items`.
+    static func stub(_ items: [SearchIssue], hidesOrganizations: Bool = false) -> SearchResponse {
+        SearchResponse(
+            totalCount: items.count,
+            items: items,
+            incompleteResults: false,
+            hidesOrganizations: hidesOrganizations
+        )
     }
 }
 
@@ -458,20 +535,24 @@ extension GitHubNotification {
         type: String = "PullRequest",
         repo: String = "octo/repo",
         title: String = "Stub notification",
-        subjectURL: String? = "https://api.github.com/repos/octo/repo/pulls/1"
+        subjectURL: String? = "https://api.github.com/repos/octo/repo/pulls/1",
+        latestCommentURL: String? = nil,
+        updatedAt: String = "2026-01-01T00:00:00Z"
     )
     -> GitHubNotification {
         let urlLine = subjectURL.map { "\"url\": \"\($0)\"" } ?? "\"url\": null"
+        let commentLine = latestCommentURL.map { "\"latest_comment_url\": \"\($0)\"" } ?? "\"latest_comment_url\": null"
         let json = """
         {
           "id": "\(id)",
           "unread": \(unread),
           "reason": "\(reason)",
-          "updated_at": "2026-01-01T00:00:00Z",
+          "updated_at": "\(updatedAt)",
           "subject": {
             "title": "\(title)",
             "type": "\(type)",
-            \(urlLine)
+            \(urlLine),
+            \(commentLine)
           },
           "repository": { "full_name": "\(repo)" }
         }
@@ -499,11 +580,15 @@ extension PullRequestDetail {
         headRef: String = "feature/stub",
         state: String = "open",
         mergeableState: String = "clean",
-        draft: Bool = false
+        draft: Bool = false,
+        additions: Int? = nil,
+        deletions: Int? = nil
     )
     -> PullRequestDetail {
         let json = """
         {
+          "additions": \(additions.map(String.init) ?? "null"),
+          "deletions": \(deletions.map(String.init) ?? "null"),
           "id": \(number),
           "number": \(number),
           "title": "Stub PR",

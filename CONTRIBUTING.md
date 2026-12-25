@@ -13,11 +13,16 @@ note is the agreement.
 ## Setup
 
 ```bash
+mise install tuist swiftformat swiftlint typos   # the versions pinned in .mise.toml
 just bootstrap   # install git hooks + materialize local xcconfigs
 just gen         # generate the Xcode project
-just check       # SwiftFormat + SwiftLint
+just check       # SwiftFormat + SwiftLint + typos
 just test        # run the test suite
 ```
+
+The `just` recipes run SwiftFormat and SwiftLint at exactly the pinned versions, even when a
+newer one from Homebrew comes first in your `PATH`: another version disagrees with CI about
+which code is clean.
 
 ## Branch & PR flow
 
@@ -46,7 +51,18 @@ docs refactor test perf style ci build revert`. Breaking changes use `!`
 Run the **cut release** action (Actions tab → pick a bump) — it bumps `Project.swift`,
 creates the milestone, opens the `stage` → `main` promotion PR, and enables auto-merge on
 it. Once the required checks pass the PR **merge-commits** into `main` (never squash, so
-`main` keeps `stage`'s history) and that's the release: `release.yml` tags `vX.Y.Z`, builds
-the signed + notarized DMG, uploads it to the GitHub release, updates the Homebrew cask, and
-back-merges `main` into `stage`. If you ever merge a promotion PR by hand, pick **Create a
+`main` keeps `stage`'s history) and that's the release: `release.yml` tags `vX.Y.Z`, creates
+the GitHub release as a draft and back-merges `main` into `stage`. It then builds the signed +
+notarized DMG, launches the app inside it as a smoke test, uploads it, publishes the release
+and updates the Homebrew cask. If you ever merge a promotion PR by hand, pick **Create a
 merge commit** — squashing it re-diverges the branches.
+
+If the DMG job fails, the release stays a draft and the previous version stays the latest one.
+Re-run the failed job, or run the **release** action by hand with the tag (`vX.Y.Z`) as input.
+If the tag job fails after it pushed the tag, only the run with the tag helps, and you
+back-merge `main` into `stage` yourself.
+
+The same run also rebuilds the DMG of a release that is already public. It replaces the file in
+place, so the download is missing for a moment, and until a re-run if the upload fails.
+Rebuilding an older version leaves the latest release and the cask alone. The rebuilt app has
+to pass the smoke test on the current macOS, which v0.6.0, for example, doesn't.

@@ -6,6 +6,9 @@ import Foundation
 struct AccountItem: Identifiable {
     let account: Account
     let issue: SearchIssue
+    /// The row outlived a poll that had no answer about it: its query failed, or GitHub gave up on
+    /// the search halfway. It may be closed by now, so it stays visible but triggers no banner.
+    var isCarriedOver = false
 
     /// Composite of account id + issue id — a bare `issue.id` (an `Int`) can collide across
     /// hosts, so scope it by account for a stable SwiftUI identity.
@@ -60,9 +63,19 @@ struct AccountRelease: Identifiable {
 struct LoadedSection: Identifiable {
     let id: String
     let title: String
-    let items: [AccountItem]
+    /// The search text `items` came from. Editing a saved query keeps its id, so this is what tells
+    /// rows that may outlive a failed poll from answers to a question nobody asks any more.
+    let query: String
+    var items: [AccountItem]
     /// Which tab the section renders under, carried over from `SearchQuery.Section.resolvedKind`.
     let kind: SearchQuery.Section.Kind
+
+    /// The same section with only the items that pass.
+    func filteringItems(_ isIncluded: (AccountItem) -> Bool) -> Self {
+        var copy = self
+        copy.items = items.filter(isIncluded)
+        return copy
+    }
 }
 
 /// The rolled-up CI status for one PR plus its per-check detail rows, hydrated lazily
@@ -100,33 +113,68 @@ struct PRState {
     /// just its check-runs against the same sha without re-fetching the detail. `nil` when the
     /// detail fetch failed (no head to record).
     let head: PullRequestDetail.Head?
+    /// The changed lines. `nil` when this hydration didn't fetch the detail; what was known stays.
+    var diff: PRDiffStat?
+}
+
+/// How many lines a PR adds and removes (see `AppStore.diffStat(for:)`).
+struct PRDiffStat {
+    let additions: Int
+    let deletions: Int
+}
+
+/// One account's slice of one saved query, the unit in which search results arrive.
+struct SectionKey: Hashable {
+    let accountID: Account.ID
+    let queryID: SearchQuery.Section.ID
+}
+
+/// What a section slice held at its last answer, so the next one can be compared with it.
+struct SectionBaseline {
+    /// The search text the items answer. An edited query keeps its id, but asks something new, and
+    /// nothing it already matches is news.
+    let query: String
+    /// `NotificationDiff.sectionItemKey` of each item.
+    let itemKeys: Set<String>
+    /// False after a single incomplete answer. What that one left out isn't new, so it takes a
+    /// second answer before anything counts as such.
+    let isSeeded: Bool
 }
 
 /// The result of loading one account's sections + inbox, gathered off the main actor and
 /// merged back on it. Value type with `Sendable` members → implicit `Sendable`.
 struct AccountLoad {
     let account: Account
-    /// Section results keyed by `SearchQuery.Section.id`. A missing key means that query
-    /// failed for this account (so the merged section can still show other accounts' rows).
-    var sections: [String: [SearchIssue]]
-    var notifications: [GitHubNotification]
+    /// Section results keyed by `SearchQuery.Section.id`. A missing key means that query failed
+    /// for this account, or wasn't asked any more — the merge then keeps the rows it had.
+    var sections: [SearchQuery.Section.ID: SearchResponse] = [:]
+    var notifications: [GitHubNotification] = []
     /// Whether the `/notifications` fetch succeeded this poll. The notification diff advances
     /// (and seeds) the inbox baseline only for accounts that loaded, so a transient inbox
     /// failure can't drop threads from the baseline and re-fire them as "new" on recovery.
-    var notificationsSucceeded: Bool
+    var notificationsSucceeded = false
+    /// When the `/notifications` fetch started — taken *before* the request goes out, so a thread
+    /// that arrives while it's in flight counts as newer (see `AppStore.inboxFetchedAt`).
+    var notificationsFetchedAt: Date?
+    /// GitHub refused the inbox outright (403): this token may not read notifications.
+    var inboxForbidden = false
     /// The `owner/name` slugs this account has starred. Best-effort like `notifications`; a
     /// failed fetch leaves the previous set in place (see `starredSucceeded`).
-    var starred: [String]
+    var starred: [String] = []
     /// Whether the `/user/starred` fetch succeeded this poll. A transient failure must not wipe
     /// the account's starred set (which would drop the star marks / Starred filter until the
     /// next good poll), so the merge keeps the prior set when this is false.
-    var starredSucceeded: Bool
-    var sessionExpired: Bool
-    var errorMessage: String?
-    /// When any request for this account hit a GitHub rate limit (from `Retry-After` /
-    /// `X-RateLimit-Reset`), the time access is expected back — the poll loop backs off to the
-    /// latest such time across accounts. nil when nothing was rate-limited this poll.
-    var rateLimitedUntil: Date?
+    var starredSucceeded = false
+    /// What went wrong along the way: an expired session, a rate limit, a message to show.
+    var failures = AppStore.LoadFailures()
+
+    /// The load of an account whose token is gone from the Keychain (a new Mac, a denied Keychain
+    /// prompt): nothing to ask GitHub with, which is an expired session and not an empty one.
+    static func withoutToken(_ account: Account) -> Self {
+        var load = Self(account: account)
+        load.failures.sessionExpired = true
+        return load
+    }
 }
 
 /// State of an in-place re-authentication (device flow) kicked off from the 401 prompt for a
@@ -143,6 +191,8 @@ enum ReauthStatus: Equatable {
     case starting
     /// Waiting for the user to enter `code` in the browser and approve.
     case awaitingAuthorization(code: String)
+    /// Signed in again; the first refresh with the new token is running.
+    case finishing
     /// The reconnect attempt failed; carries a friendly message.
     case failed(String)
 }

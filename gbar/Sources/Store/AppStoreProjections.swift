@@ -70,7 +70,11 @@ extension AppStore {
     func filteredSections(kind: SearchQuery.Section.Kind) -> [LoadedSection] {
         sections
             .filter { $0.kind == kind }
-            .map { LoadedSection(id: $0.id, title: $0.title, items: visible($0.items), kind: $0.kind) }
+            .map { section in
+                var scoped = section
+                scoped.items = visible(section.items)
+                return scoped
+            }
     }
 
     /// Total PR-section items (filtered) — the count shown on the PRs tab.
@@ -88,6 +92,42 @@ extension AppStore {
         visibleNotifications.filter(\.notification.unread).count
     }
 
+    /// Accounts in the active filter whose token may not read the inbox, in account order.
+    var inaccessibleInboxAccounts: [Account] {
+        accounts.filter { inboxInaccessibleAccounts.contains($0.id) && (accountFilter ?? $0.id) == $0.id }
+    }
+
+    /// None of the inboxes in the active filter can be read, so the Inbox tab has nothing to show.
+    var isInboxInaccessible: Bool {
+        let inView = accountFilter == nil ? accounts.count : 1
+        return !accounts.isEmpty && inaccessibleInboxAccounts.count == inView
+    }
+
+    /// Says whose inbox is missing and how to get it back, so it doesn't pass for an empty one.
+    /// nil while every inbox in the active filter can be read.
+    var inboxAccessMessage: String? {
+        let logins = inaccessibleInboxAccounts.map(\.login)
+        guard !logins.isEmpty else { return nil }
+        let subject = accounts.count == 1 ? "This token" : "The token for \(logins.joined(separator: " and "))"
+        return "\(subject) can't read notifications. Use a classic token with the notifications scope."
+    }
+
+    /// Accounts in the active filter whose results leave out organizations that require single
+    /// sign-on, in account order.
+    var ssoLimitedAccountsInView: [Account] {
+        accounts.filter { ssoLimitedAccounts.contains($0.id) && (accountFilter ?? $0.id) == $0.id }
+    }
+
+    /// Says whose results are missing organizations and how to get them back; nil when nothing is
+    /// missing. A quiet notice next to results that are otherwise fine, so it never goes through
+    /// `lastErrorMessage`, and a view that shows both should put the error first.
+    var ssoNotice: String? {
+        let logins = ssoLimitedAccountsInView.map(\.login)
+        guard !logins.isEmpty else { return nil }
+        let subject = accounts.count == 1 ? "your token" : "the token for \(logins.joined(separator: " and "))"
+        return "Some organizations are hidden. Authorize \(subject) for single sign-on in GitHub's token settings."
+    }
+
     /// Whether the repo an item sits on is starred by that item's account (case-insensitive).
     func isStarred(_ item: AccountItem) -> Bool {
         starredByAccount[item.account.id]?.contains(item.issue.repositorySlug.lowercased()) ?? false
@@ -101,6 +141,12 @@ extension AppStore {
     /// The hydrated CI status/detail for a tagged PR item, if any.
     func checks(for item: AccountItem) -> PRChecks? {
         prChecks[PRCheckKey(accountID: item.account.id, prID: item.issue.id)]
+    }
+
+    /// The lines a tagged PR item adds and removes, for `DiffStat` (`nil` = not known yet).
+    func diffStat(for item: AccountItem) -> (additions: Int, deletions: Int)? {
+        prDiffStats[PRCheckKey(accountID: item.account.id, prID: item.issue.id)]
+            .map { ($0.additions, $0.deletions) }
     }
 
     /// The hydrated action gate for a tagged PR item, if any (`nil` = not yet hydrated).

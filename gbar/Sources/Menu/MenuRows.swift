@@ -6,6 +6,15 @@ import SwiftUI
 struct PRRowItem: View {
     let store: AppStore
     let item: AccountItem
+    let rowID: MenuRowID
+    /// The keyboard selection is on this row.
+    let isSelected: Bool
+    /// Where the row reports its merge picker or approval comment, so Esc can close it.
+    let rowControls: OpenRowControls
+    let isMenuOpen: @MainActor () -> Bool
+    /// Runs an action that may remove this row, and keeps the row listed until it returns (see
+    /// `MenuContentView.holdingRows`).
+    let holdInList: @MainActor (_ action: @MainActor () async -> Void) async -> Void
     var openURL: (URL) -> Void
 
     /// The hydrated CI status/detail for this PR. Read here (not passed in from the parent list)
@@ -16,11 +25,13 @@ struct PRRowItem: View {
     }
 
     /// Which inline action the row is currently morphed into. Merge and Approve both replace the
-    /// row's middle region rather than popping a modal, matching the app's slide-in motion.
-    private enum RowActionMode {
+    /// row's middle region rather than popping a modal, matching the app's slide-in motion;
+    /// `confirmed` is the row again, with a checkmark and what just happened.
+    private enum RowActionMode: Equatable {
         case idle
         case merge
         case approve
+        case confirmed(String)
     }
 
     @State private var expanded = false
@@ -31,11 +42,12 @@ struct PRRowItem: View {
     /// Guards against duplicate submits from a rapid double-tap. Owned here (not in the
     /// hover-gated `PRQuickActions`) so it survives the accessory unmounting on hover-out.
     @State private var isSubmitting = false
+    @State private var clickGuard = ClickGuard()
     @FocusState private var approveFocused: Bool
+    /// False while another tab is shown (see `TabPager`). This one stays alive then, and so does a
+    /// half-typed approval.
+    @Environment(\.isEnabled) private var isTabVisible
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// Matches the idle `HoverRow`'s min height so morphing to the inline controls doesn't
-    /// change the row's height (which would nudge the whole list up/down).
-    @Environment(\.density) private var density
 
     /// Leading gutter reserved for the disclosure chevron so PR titles align whether or
     /// not a row has checks to expand.
@@ -82,6 +94,8 @@ struct PRRowItem: View {
                 disclosure
                 actionArea
             }
+            // The account avatar stays beside this line when the checks are expanded below it.
+            .alignmentGuide(.listRowCenter) { $0[VerticalAlignment.center] }
             if expanded {
                 ForEach(checkModels) { model in
                     HoverRow { CheckRow(model: model) }
@@ -89,6 +103,15 @@ struct PRRowItem: View {
                 }
             }
         }
+        // A comment field on a hidden tab would still take the keys, and Return would submit it.
+        .onChange(of: isTabVisible) { if !isTabVisible { approveFocused = false } }
+        // The field is disabled while an approval is sent and loses the caret. Still open afterwards
+        // means it failed, so give the caret back.
+        .onChange(of: isSubmitting) {
+            guard !isSubmitting, isTabVisible, actionMode == .approve else { return }
+            resumeComment()
+        }
+        .onDisappear { rowControls.closed(rowID) }
     }
 
     /// The morphing middle region: the normal row + hover actions when idle, or an inline
@@ -100,80 +123,124 @@ struct PRRowItem: View {
             // The open-URL button and the quick-action buttons are siblings inside HoverRow
             // (not nested), so tapping Approve/Merge doesn't also fire the row's open-URL
             // action. The accessory only takes hits while revealed (see HoverRow).
-            HoverRow(trailingAccessory: {
-                PRQuickActions(
-                    issue: issue,
-                    isSubmitting: isSubmitting,
-                    showApprove: showApprove,
-                    showMerge: showMerge,
-                    onApprove: { enterApprove() },
-                    onMerge: { setMode(.merge) }
-                )
-            }, content: {
-                Button {
-                    if let url = WebLink.parse(issue.htmlURL) { openURL(url) }
-                } label: {
-                    PRRow(issue: issue, ci: checks?.status, isStarred: store.isStarred(item))
-                }
-                .buttonStyle(.plain)
-                // Keep the hover-gated Approve/Merge reachable via VoiceOver's actions rotor —
-                // but only the ones actually applicable to this PR.
-                .accessibilityActions {
-                    if showApprove {
-                        Button("Approve \(prLabel)") { enterApprove() }
-                    }
-                    if showMerge {
-                        Button("Merge \(prLabel)") { setMode(.merge) }
-                    }
-                }
-            })
-        case .merge:
-            MergeMethodBar(
-                methods: allowedMergeMethods,
-                submittingMethod: submittingMethod,
-                isSubmitting: isSubmitting,
-                onSelect: { method in
-                    submittingMethod = method
-                    submit {
-                        await store.merge(item, method: method)
-                        submittingMethod = nil
-                        setMode(.idle)
-                    }
+            HoverRow(
+                isFocused: isSelected,
+                trailingAccessory: {
+                    PRQuickActions(
+                        issue: issue,
+                        isSubmitting: isSubmitting,
+                        showApprove: showApprove,
+                        showMerge: showMerge,
+                        onApprove: { enterApprove() },
+                        onMerge: { setMode(.merge) }
+                    )
                 },
-                onCancel: { setMode(.idle) }
+                content: {
+                    Button {
+                        if let url = WebLink.parse(issue.htmlURL) { openURL(url) }
+                    } label: {
+                        row()
+                    }
+                    .buttonStyle(.plain)
+                    // Keep the hover-gated Approve/Merge reachable via VoiceOver's actions rotor —
+                    // but only the ones actually applicable to this PR.
+                    .accessibilityActions {
+                        if showApprove {
+                            Button("Approve \(prLabel)") { enterApprove() }
+                        }
+                        if showMerge {
+                            Button("Merge \(prLabel)") { setMode(.merge) }
+                        }
+                    }
+                }
             )
-            .padding(.horizontal, Theme.Spacing.md)
-            .frame(maxWidth: .infinity, minHeight: density.rowHeight, alignment: .trailing)
-            .transition(.scale(scale: 0.7, anchor: .trailing).combined(with: .opacity))
+        case .merge:
+            inlineControls {
+                MergeMethodBar(
+                    methods: allowedMergeMethods,
+                    submittingMethod: submittingMethod,
+                    isSubmitting: isSubmitting,
+                    onSelect: { method in ifMeant { runMerge(method) } },
+                    onCancel: { ifMeant(cancel) }
+                )
+            }
+            .transition(Motion.transition(
+                reduceMotion, .scale(scale: 0.7, anchor: .trailing).combined(with: .opacity)
+            ))
         case .approve:
-            HStack(spacing: Theme.Spacing.sm) {
-                // A hidden state badge reserves exactly the leading space PRRow gives its own
-                // badge, so the field's text lines up with the PR title above it.
-                StateBadge(state: GitHubState(issue: issue), size: .small)
-                    .hidden()
-                    .accessibilityHidden(true)
+            inlineControls {
                 ApproveComposer(
                     message: $approveMessage,
                     isSubmitting: isSubmitting,
                     focus: $approveFocused,
-                    onApprove: { runApprove() },
-                    onCancel: {
-                        approveMessage = ""
-                        setMode(.idle)
-                    }
+                    onReturn: { runApprove() },
+                    onApprove: { ifMeant(runApprove) },
+                    onCancel: { ifMeant(cancel) }
                 )
+                // Skip the icon column, so the field's text lines up with the PR titles.
+                .padding(.leading, Theme.Layout.rowIconWidth + Theme.Spacing.sm)
             }
-            .padding(.horizontal, Theme.Spacing.md)
-            .frame(maxWidth: .infinity, minHeight: density.rowHeight)
-            .transition(.move(edge: .trailing).combined(with: .opacity))
+            .transition(Motion.reveal(reduceMotion, from: .trailing))
+        case let .confirmed(word):
+            HoverRow(isFocused: isSelected) { row(confirmation: word) }
         }
     }
 
+    private func row(confirmation: String? = nil) -> PRRow {
+        let diff = store.diffStat(for: item)
+        return PRRow(
+            issue: issue,
+            ci: checks?.status,
+            additions: diff?.additions,
+            deletions: diff?.deletions,
+            isStarred: store.isStarred(item),
+            confirmation: confirmation
+        )
+    }
+
+    /// Lays inline controls over the row's own (hidden) content, so morphing never changes the
+    /// row's height, which would nudge the whole list up or down.
+    private func inlineControls(@ViewBuilder _ controls: () -> some View) -> some View {
+        row()
+            .hidden()
+            .overlay(alignment: .trailing) { controls() }
+            .padding(.horizontal, Theme.Spacing.md)
+            .padding(.vertical, Theme.Layout.rowVerticalPadding)
+            .frame(maxWidth: .infinity, minHeight: Theme.Layout.rowMinHeight)
+            .background { RowHighlight(isFocused: isSelected) }
+    }
+
     /// Change the inline action mode with the morph animation. Driven here (not via an ambient
-    /// `.animation(value:)` modifier) so the animation only fires on an explicit action — an
-    /// ambient modifier makes the `LazyVStack` animate rows as it recycles them mid-scroll.
-    private func setMode(_ mode: RowActionMode) {
-        withAnimation(Motion.respecting(reduceMotion, Motion.spring)) { actionMode = mode }
+    /// `.animation(value:)` modifier) so the animation only fires on an explicit action, never
+    /// when a background refresh changes the list.
+    private func setMode(_ mode: RowActionMode, animated: Bool = true) {
+        withAnimation(animated ? Motion.respecting(reduceMotion, Motion.spring) : nil) { actionMode = mode }
+        switch mode {
+        case .approve:
+            clickGuard.controlsOpened()
+            // The comment stays for next time, without the caret (see `MenuKeyMonitor.start`).
+            rowControls.opened(rowID, close: cancel) { approveFocused = false }
+        case .merge:
+            clickGuard.controlsOpened()
+            // The picker doesn't say which PR it is for, and nobody remembers that until next time.
+            rowControls.opened(rowID, close: cancel) { if !isSubmitting { setMode(.idle, animated: false) } }
+        case .confirmed,
+             .idle:
+            rowControls.closed(rowID)
+        }
+    }
+
+    /// Run a click on the inline controls, unless it only finishes the double-click that opened them.
+    private func ifMeant(_ action: () -> Void) {
+        if clickGuard.accepts() { action() }
+    }
+
+    /// Close the merge picker or the approval comment without acting (Cancel, Esc). Not while a
+    /// request is under way: how it ends still has to show.
+    private func cancel() {
+        guard !isSubmitting else { return }
+        approveMessage = ""
+        setMode(.idle)
     }
 
     /// Enter the approve composer and focus its field. `approveFocused` is also set in the
@@ -184,13 +251,51 @@ struct PRRowItem: View {
         approveFocused = true
     }
 
-    /// Submit the approval with the composed (optional) message, then reset back to idle.
+    /// Go on typing where the comment ends. Focusing a field selects all of its text, and the next key
+    /// would wipe it; SwiftUI can only move the caret from macOS 15 on, so this asks the field editor.
+    private func resumeComment() {
+        DispatchQueue.main.async {
+            // Not from under someone who went on to search, nor for a menu that has closed meanwhile:
+            // the next Return would then submit the approval.
+            guard isMenuOpen(), !(NSApp.keyWindow?.firstResponder is NSTextView) else { return }
+            approveFocused = true
+            DispatchQueue.main.async {
+                NSApp.sendAction(#selector(NSResponder.moveToEndOfDocument(_:)), to: nil, from: nil)
+            }
+        }
+    }
+
+    /// Submit the approval with the composed (optional) message, then settle back to idle. If it
+    /// fails, the comment stays open as typed for another try; the status strip says why.
     private func runApprove() {
         submit {
-            await store.approve(item, message: approveMessage)
+            guard await store.approve(item, message: approveMessage) else { return }
             approveMessage = ""
+            await confirm("Approved")
             setMode(.idle)
         }
+    }
+
+    /// Merge with the chosen method. On success the store drops the PR; the row stays listed just
+    /// long enough to say so, and then leaves as it is, without passing through idle.
+    private func runMerge(_ method: MergeMethod) {
+        submittingMethod = method
+        submit {
+            await holdInList {
+                if await store.merge(item, method: method) {
+                    await confirm("Merged")
+                } else {
+                    setMode(.idle)
+                }
+            }
+            submittingMethod = nil
+        }
+    }
+
+    /// Show the success checkmark for a moment. Only call it for an action that went through.
+    private func confirm(_ word: String) async {
+        setMode(.confirmed(word))
+        try? await Task.sleep(for: Motion.confirmation)
     }
 
     /// Run a quick action guarded by `isSubmitting` so a double-tap can't fire it twice.
@@ -208,7 +313,7 @@ struct PRRowItem: View {
     private var disclosure: some View {
         if actionMode == .idle, !checkModels.isEmpty {
             Button {
-                withAnimation(Motion.spring) { expanded.toggle() }
+                withAnimation(Motion.moving(reduceMotion, Motion.spring)) { expanded.toggle() }
             } label: {
                 Image(systemName: "chevron.right")
                     .font(Theme.Typography.caption)
@@ -308,6 +413,8 @@ private struct ApproveComposer: View {
     @Binding var message: String
     let isSubmitting: Bool
     var focus: FocusState<Bool>.Binding
+    /// Return in the field. A key press of its own, so never an accident like a double-click.
+    var onReturn: () -> Void
     var onApprove: () -> Void
     var onCancel: () -> Void
 
@@ -317,14 +424,14 @@ private struct ApproveComposer: View {
                 .textFieldStyle(.plain)
                 .font(Theme.Typography.caption)
                 .focused(focus)
-                .onSubmit { onApprove() }
+                .onSubmit { onReturn() }
                 .frame(maxWidth: .infinity)
                 .frame(height: 26)
                 // Just an underline — accented while focused — so the field feels inline rather
                 // than a boxed control.
                 .overlay(alignment: .bottom) {
                     Rectangle()
-                        .fill(focus.wrappedValue ? Theme.Palette.accent : Surface.hairline)
+                        .fill(focus.wrappedValue ? Theme.Palette.accentGlyph : Surface.hairline)
                         .frame(height: 1)
                 }
 
@@ -345,30 +452,58 @@ private struct ApproveComposer: View {
         .disabled(isSubmitting)
         // The field is only mounted once the row morphs to `.approve`; focus it on the next
         // runloop tick (after the morph settles) so the caret reliably lands without a click.
-        // The menu-bar panel is key, so it receives keystrokes (see `SearchField`).
+        // The popover's window is key, so it receives keystrokes (see `SearchField`).
         .onAppear { DispatchQueue.main.async { focus.wrappedValue = true } }
     }
 }
 
-/// An Actions workflow-run list row: tap to open the run on GitHub. Read-only — Actions has no
-/// per-row quick action in this pass, so it composes the plain `HoverRow` (plus the merged-view
-/// account avatar, like the other tabs).
+extension VerticalAlignment {
+    private enum ListRowCenter: AlignmentID {
+        static func defaultValue(in context: ViewDimensions) -> CGFloat {
+            context[VerticalAlignment.center]
+        }
+    }
+
+    /// The middle of a list row's main line. The same as `center`, except for a row that has more
+    /// content expanded below that line.
+    static let listRowCenter = VerticalAlignment(ListRowCenter.self)
+}
+
+/// A list row with its account's avatar in front. The avatar only shows in the merged
+/// multi-account view, so a row's provenance is clear there and not redundant elsewhere.
+struct AccountRow<Content: View>: View {
+    let account: Account
+    let showsBadge: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        HStack(alignment: .listRowCenter, spacing: Theme.Spacing.xs) {
+            if showsBadge {
+                Avatar(login: account.login, url: account.avatarImageURL, size: .small)
+                    .gbTooltip(account.login)
+            }
+            content()
+        }
+    }
+}
+
+/// A CI workflow-run list row: tap to open the run on GitHub. Read-only — runs have no
+/// per-row quick action in this pass, so it composes the plain `HoverRow`.
 struct ActionRunRowItem: View {
     let item: AccountActionRun
     let showAccountBadge: Bool
     var isStarred = false
+    var isSelected = false
     var openURL: (URL) -> Void
 
     var body: some View {
-        HStack(spacing: Theme.Spacing.xs) {
-            if showAccountBadge {
-                Avatar(login: item.account.login, url: item.account.avatarImageURL, size: .small)
-                    .gbTooltip(item.account.login)
-            }
+        AccountRow(account: item.account, showsBadge: showAccountBadge) {
             Button {
                 if let url = WebLink.parse(item.run.htmlURL) { openURL(url) }
             } label: {
-                HoverRow { ActionRunRow(model: ActionRunRow.Model(item, isStarred: isStarred)) }
+                HoverRow(isFocused: isSelected) {
+                    ActionRunRow(model: ActionRunRow.Model(item, isStarred: isStarred))
+                }
             }
             .buttonStyle(.plain)
         }
@@ -380,18 +515,17 @@ struct ReleaseRowItem: View {
     let item: AccountRelease
     let showAccountBadge: Bool
     var isStarred = false
+    var isSelected = false
     var openURL: (URL) -> Void
 
     var body: some View {
-        HStack(spacing: Theme.Spacing.xs) {
-            if showAccountBadge {
-                Avatar(login: item.account.login, url: item.account.avatarImageURL, size: .small)
-                    .gbTooltip(item.account.login)
-            }
+        AccountRow(account: item.account, showsBadge: showAccountBadge) {
             Button {
                 if let url = WebLink.parse(item.release.htmlURL) { openURL(url) }
             } label: {
-                HoverRow { ReleaseRow(model: ReleaseRow.Model(item, isStarred: isStarred)) }
+                HoverRow(isFocused: isSelected) {
+                    ReleaseRow(model: ReleaseRow.Model(item, isStarred: isStarred))
+                }
             }
             .buttonStyle(.plain)
         }

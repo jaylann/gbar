@@ -90,7 +90,7 @@ final class AppStoreTests: XCTestCase {
         await store.approve(pr)
 
         XCTAssertEqual(fake.recorder.approvals, [.init(repo: "octo/repo", number: 42)])
-        XCTAssertNil(store.lastErrorMessage)
+        XCTAssertNil(store.actionError)
     }
 
     func testApproveForwardsReviewBody() async throws {
@@ -124,7 +124,7 @@ final class AppStoreTests: XCTestCase {
         try await store.approve(item(SearchIssue.stub(id: 1, number: 42)))
 
         XCTAssertEqual(fake.recorder.approvals.count, 1)
-        XCTAssertNotNil(store.lastErrorMessage)
+        XCTAssertNotNil(store.actionError)
     }
 
     /// After a successful approve, the PR's gate must update immediately — Approve hidden,
@@ -236,15 +236,16 @@ final class AppStoreTests: XCTestCase {
         fake.defaultResult = SearchIssue.stubs(count: 2) // ids/numbers 0 and 1
         let store = try makeStore(api: fake)
         await store.refresh()
+        await store.awaitChecksHydration() // the hydrated head is what the merge gets pinned to
         let target = try XCTUnwrap(store.sections.first?.items.first) // id 0
 
         await store.merge(target, method: .squash)
 
         XCTAssertEqual(
             fake.recorder.merges,
-            [.init(repo: "octo/repo", number: target.issue.number, method: .squash)]
+            [.init(repo: "octo/repo", number: target.issue.number, method: .squash, sha: "abc1234def")]
         )
-        XCTAssertNil(store.lastErrorMessage)
+        XCTAssertNil(store.actionError)
         // The merged PR is gone from every section; the other item remains.
         XCTAssertTrue(store.sections.allSatisfy { section in section.items.allSatisfy { $0.id != target.id } })
         XCTAssertTrue(store.sections.contains { section in section.items.contains { $0.id != target.id } })
@@ -259,7 +260,7 @@ final class AppStoreTests: XCTestCase {
         try await store.merge(item(SearchIssue.stub(id: 7, number: 7)), method: .merge)
 
         XCTAssertEqual(fake.recorder.merges.count, 1)
-        XCTAssertNotNil(store.lastErrorMessage)
+        XCTAssertNotNil(store.actionError)
     }
 
     func testMergeErrorKeepsItemInSections() async throws {
@@ -274,7 +275,7 @@ final class AppStoreTests: XCTestCase {
 
         await store.merge(target, method: .merge)
 
-        XCTAssertNotNil(store.lastErrorMessage)
+        XCTAssertNotNil(store.actionError)
         // A failed merge must NOT remove the row: the target is still present.
         XCTAssertTrue(store.sections.contains { section in section.items.contains { $0.id == target.id } })
     }
@@ -863,7 +864,7 @@ final class AppStoreTests: XCTestCase {
 
         XCTAssertEqual(fake.recorder.markedThreadIDs, ["1"])
         XCTAssertEqual(store.notifications.map(\.notification.id), ["2"])
-        XCTAssertNil(store.lastErrorMessage)
+        XCTAssertNil(store.actionError)
     }
 
     func testMarkReadFailureSetsErrorAndKeepsItem() async throws {
@@ -881,7 +882,7 @@ final class AppStoreTests: XCTestCase {
         await store.markRead(target)
 
         XCTAssertEqual(store.notifications.map(\.notification.id), ["1"])
-        XCTAssertNotNil(store.lastErrorMessage)
+        XCTAssertNotNil(store.actionError)
     }
 
     func testMarkAllReadCallsBulkAPIAndClearsInbox() async throws {
@@ -894,7 +895,7 @@ final class AppStoreTests: XCTestCase {
 
         XCTAssertEqual(fake.recorder.markAllCount, 1)
         XCTAssertTrue(store.notifications.isEmpty)
-        XCTAssertNil(store.lastErrorMessage)
+        XCTAssertNil(store.actionError)
     }
 
     func testMarkAllReadFailureSetsErrorAndKeepsItems() async throws {
@@ -908,7 +909,7 @@ final class AppStoreTests: XCTestCase {
         await store.markAllRead()
 
         XCTAssertEqual(store.notifications.map(\.notification.id), ["1", "2"])
-        XCTAssertNotNil(store.lastErrorMessage)
+        XCTAssertNotNil(store.actionError)
     }
 
     /// With the account filter scoped to one account, only that account's inbox is cleared and
@@ -935,7 +936,7 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(fakeA.recorder.markAllCount, 1)
         XCTAssertEqual(fakeB.recorder.markAllCount, 0)
         XCTAssertEqual(store.notifications.map(\.notification.id), ["b1"])
-        XCTAssertNil(store.lastErrorMessage)
+        XCTAssertNil(store.actionError)
     }
 
     // MARK: - Multi-account aggregation & filtering

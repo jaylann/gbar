@@ -9,12 +9,14 @@ struct DiffStat: View {
 
     var body: some View {
         HStack(spacing: Theme.Spacing.xs) {
-            Text("+\(additions)")
+            // Verbatim, or a German system would write 2310 as "2.310", which reads as a decimal here.
+            Text(verbatim: "+\(additions)")
                 .foregroundStyle(Theme.Palette.open)
-            Text("−\(deletions)")
+            Text(verbatim: "−\(deletions)")
                 .foregroundStyle(Theme.Palette.closed)
         }
         .font(Theme.Typography.mono)
+        .fixedSize()
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(additions) additions, \(deletions) deletions")
     }

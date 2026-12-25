@@ -22,6 +22,8 @@ enum AppConfig {
     /// Derives the device-flow web host (where users authorize) from an API base URL.
     ///
     /// - `api.github.com` maps to `https://github.com`.
+    /// - Enterprise **Cloud with data residency** (`https://api.<tenant>.ghe.com`) maps to
+    ///   `https://<tenant>.ghe.com`, the same way.
     /// - Enterprise API URLs (`https://ghe.example.com/api/v3`) drop the `/api` path,
     ///   keeping scheme + host.
     /// - Anything we can't parse falls back to the public `https://github.com`.
@@ -36,9 +38,12 @@ enum AppConfig {
         if host == "api.github.com" {
             return URL(string: "\(scheme)://github.com") ?? fallback
         }
-        // Enterprise: keep scheme + host (+ port), drop the /api(/v3) path.
+        // Enterprise: keep scheme + host (+ port), drop the /api(/v3) path. Only GitHub's own cloud
+        // hosts have the API on a subdomain of the web host.
+        let isTenantAPI = host.hasPrefix("api.") && host.hasSuffix(".ghe.com")
+        let webHost = isTenantAPI ? String(host.dropFirst("api.".count)) : host
         let port = components.port.map { ":\($0)" } ?? ""
-        return URL(string: "\(scheme)://\(host)\(port)") ?? fallback
+        return URL(string: "\(scheme)://\(webHost)\(port)") ?? fallback
     }
 
     /// Derives the GraphQL endpoint from a REST API base URL — a different host/path than REST.

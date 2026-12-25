@@ -10,7 +10,7 @@ struct StarMarker: View {
         if isStarred {
             Image(systemName: "star.fill")
                 .font(Theme.Typography.caption)
-                .foregroundStyle(Theme.Palette.accent)
+                .foregroundStyle(Theme.Palette.accentGlyph)
                 .accessibilityLabel("Starred repository")
         }
     }

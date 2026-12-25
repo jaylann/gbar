@@ -30,9 +30,13 @@ struct PRRef: Hashable {
 /// permissions (→ an optimistic gate, matching a missing `repoMergeInfo` cache entry).
 struct PullRequestBundle {
     let detail: PullRequestDetail
-    let reviews: [PullRequestReview]
-    let checkRuns: [CheckRun]
+    var reviews: [PullRequestReview]
+    var checkRuns: [CheckRun]
     let mergeInfo: RepoMergeInfo?
+    /// The query reads one page of each list. Whether there was more, which `GitHubClient` then
+    /// fetches over REST; still true in its answer only if that didn't get to the end either.
+    var checksTruncated = false
+    var reviewsTruncated = false
 }
 
 /// The GitHub data surface gbar needs. A protocol so the store can be tested against a
@@ -41,8 +45,9 @@ protocol GitHubAPI: Sendable {
     /// Fetch the authenticated user (`GET /user`) — resolves a token to its account, used to
     /// label and validate accounts on add.
     func currentUser() async throws -> GitHubUser
-    /// Run a `/search/issues` query and return the matching PRs/issues.
-    func searchIssues(_ query: String) async throws -> [SearchIssue]
+    /// Run a `/search/issues` query and return the matching PRs/issues, together with what GitHub
+    /// said about how complete that answer is.
+    func searchIssues(_ query: String) async throws -> SearchResponse
     /// Fetch the full detail for a single pull request (`owner/name` slug + number).
     func pullRequest(repo: String, number: Int) async throws -> PullRequestDetail
     /// Fetch the reviews submitted on a pull request (`owner/name` slug + number).
@@ -51,22 +56,27 @@ protocol GitHubAPI: Sendable {
     /// few internally-chunked) GraphQL round-trip(s), collapsing the per-PR REST N+1. Best-effort
     /// per node: a PR the viewer can't resolve comes back absent (skipped, like a failed REST
     /// fetch). Throws on a transport/decode/whole-response GraphQL failure so the caller can fall
-    /// back to the per-PR REST path (GitHub Enterprise servers may not expose every field).
+    /// back to the per-PR REST path (GitHub Enterprise servers may not expose every field), and
+    /// `GitHubGraphQL.BudgetSpent` when it should wait instead.
     func pullRequestBatch(_ refs: [PRRef]) async throws -> [PRRef: PullRequestBundle]
     /// Fetch a repository's detail (`owner/name` slug) — used for the viewer's permissions.
     func repository(repo: String) async throws -> RepositoryInfo
     /// Submit an approving review on a pull request, with an optional review body.
     func approvePullRequest(repo: String, number: Int, body: String?) async throws
-    /// Merge a pull request using the given strategy.
-    func mergePullRequest(repo: String, number: Int, method: MergeMethod) async throws
+    /// Merge a pull request using the given strategy. `sha` is the head commit the user was shown:
+    /// GitHub refuses the merge (409) when the PR's head has moved past it. `nil` merges whatever
+    /// the head is.
+    func mergePullRequest(repo: String, number: Int, method: MergeMethod, sha: String?) async throws
     /// Mark a notification thread as read.
     func markNotificationRead(threadID: String) async throws
-    /// Mark every notification for the authenticated user as read (`PUT /notifications`).
-    func markAllNotificationsRead() async throws
-    /// Fetch the signed-in user's notifications.
+    /// Mark the authenticated user's notifications as read (`PUT /notifications`), except threads
+    /// updated after `lastReadAt` — those arrived since the inbox was fetched and are still unseen.
+    func markAllNotificationsRead(lastReadAt: Date) async throws
+    /// Fetch the signed-in user's unread notifications. Paginated internally, up to a page cap.
     func notifications() async throws -> [GitHubNotification]
-    /// Fetch the check runs for a commit (`owner/name` slug + git ref/SHA).
-    func checkRuns(repo: String, ref: String) async throws -> [CheckRun]
+    /// Fetch the check runs for a commit (`owner/name` slug + git ref/SHA). Paginated internally, up
+    /// to a page cap; the list says whether it reached the end.
+    func checkRuns(repo: String, ref: String) async throws -> CheckRunList
     /// Fetch the `owner/name` slugs of every repository the viewer has starred. Paginated
     /// internally; the result is a cross-tab "starred" signal, not a browsable list.
     func starredRepos() async throws -> [String]
@@ -82,15 +92,19 @@ struct GitHubClient: GitHubAPI {
     enum ClientError: Error, Equatable {
         case http(Int)
         case badURL
-        /// GitHub reported a primary/secondary rate limit (403/429 with a rate-limit header).
-        /// `until` is when access is expected back, from `Retry-After` or `X-RateLimit-Reset`
-        /// (nil when GitHub sent neither). The poll loop backs off to this time instead of
-        /// hammering the same cadence into a longer lockout.
+        /// GitHub reported a primary/secondary rate limit (any 429, or a 403 that says so — a plain
+        /// 403 is a refusal and stays `.http(403)`). `until` is when access is expected back, nil
+        /// when GitHub didn't say (see `rateLimitReset`). The poll loop backs off to this time
+        /// instead of hammering the same cadence into a longer lockout.
         case rateLimited(until: Date?)
         /// A GraphQL response carried a top-level `errors` array with no usable `data` (a malformed
         /// query, a revoked scope, or a GHE version missing a requested field). The batch caller
         /// catches this and falls back to the per-PR REST hydration.
         case graphQL(String)
+
+        var isRateLimit: Bool {
+            if case .rateLimited = self { true } else { false }
+        }
     }
 
     let baseURL: URL
@@ -116,6 +130,10 @@ struct GitHubClient: GitHubAPI {
         // via 304s, without writing private-repo PR/review bodies to disk at rest. A cold launch
         // pays one full poll before the cache warms.
         config.urlCache = URLCache(memoryCapacity: 16 << 20, diskCapacity: 0)
+        // How long a silent host may hold a request (the default is 60). An account's requests run
+        // one after the other and a refresh waits for all accounts, so this is what an Enterprise
+        // host behind a disconnected VPN costs every other account.
+        config.timeoutIntervalForRequest = 20
         return URLSession(configuration: config)
     }()
 
@@ -125,7 +143,10 @@ struct GitHubClient: GitHubAPI {
         return try Self.decoder.decode(GitHubUser.self, from: data)
     }
 
-    func searchIssues(_ query: String) async throws -> [SearchIssue] {
+    /// One page is all a section shows, so it is also as far as a search goes.
+    static let searchPageSize = 50
+
+    func searchIssues(_ query: String) async throws -> SearchResponse {
         let request = try makeRequest(
             path: "search/issues",
             queryItems: [
@@ -136,11 +157,13 @@ struct GitHubClient: GitHubAPI {
                 // and re-fire "new item" notifications. Newest-updated first also reads best.
                 URLQueryItem(name: "sort", value: "updated"),
                 URLQueryItem(name: "order", value: "desc"),
-                URLQueryItem(name: "per_page", value: "50"),
+                URLQueryItem(name: "per_page", value: String(Self.searchPageSize)),
             ]
         )
-        let data = try await execute(request)
-        return try Self.decoder.decode(SearchResponse.self, from: data).items
+        let (data, response) = try await executeWithResponse(request)
+        var answer = try Self.decoder.decode(SearchResponse.self, from: data)
+        answer.hidesOrganizations = Self.hidesOrganizations(response)
+        return answer
     }
 
     func pullRequest(repo: String, number: Int) async throws -> PullRequestDetail {
@@ -204,9 +227,13 @@ struct GitHubClient: GitHubAPI {
         for chunk in refs.chunked(into: Self.graphQLBatchSize) {
             let payload = GitHubGraphQL.batchQuery(for: chunk)
             let request = try makeGraphQLRequest(url: endpoint, body: payload)
-            let data = try await execute(request)
-            let bundles = try GitHubGraphQL.decodeBatch(data, for: chunk)
-            result.merge(bundles) { _, new in new }
+            let (data, response) = try await executeWithResponse(request)
+            let bundles = try GitHubGraphQL.decodeBatch(
+                data,
+                for: chunk,
+                rateLimitReset: Self.rateLimitReset(from: response)
+            )
+            try await result.merge(completingLists(of: bundles)) { _, new in new }
         }
         return result
     }
@@ -222,11 +249,13 @@ struct GitHubClient: GitHubAPI {
         _ = try await execute(request)
     }
 
-    func mergePullRequest(repo: String, number: Int, method: MergeMethod) async throws {
+    func mergePullRequest(repo: String, number: Int, method: MergeMethod, sha: String?) async throws {
+        var payload = ["merge_method": method.rawValue]
+        if let sha { payload["sha"] = sha }
         let request = try makeRequest(
             path: "repos/\(repo)/pulls/\(number)/merge",
             method: "PUT",
-            body: ["merge_method": method.rawValue]
+            body: payload
         )
         _ = try await execute(request)
     }
@@ -236,21 +265,68 @@ struct GitHubClient: GitHubAPI {
         _ = try await execute(request)
     }
 
-    func markAllNotificationsRead() async throws {
-        let request = try makeRequest(path: "notifications", method: "PUT")
+    func markAllNotificationsRead(lastReadAt: Date) async throws {
+        let request = try makeRequest(
+            path: "notifications",
+            method: "PUT",
+            body: ["last_read_at": Self.isoPlain.format(lastReadAt)]
+        )
         _ = try await execute(request)
     }
 
+    /// Max pages of the inbox to walk, at GitHub's largest page size for this endpoint. Older
+    /// threads than that aren't listed; "Mark all read" still covers them.
+    static let notificationsPageCap = 4
+    static let notificationsPerPage = 50
+
     func notifications() async throws -> [GitHubNotification] {
-        let request = try makeRequest(path: "notifications")
-        let data = try await execute(request)
-        return try Self.decoder.decode([GitHubNotification].self, from: data)
+        var threads: [GitHubNotification] = []
+        // A thread arriving between two requests shifts the rest down a page, so one can come back
+        // twice. The id is the row's identity, so keep the first only.
+        var seen = Set<String>()
+        for page in 1...Self.notificationsPageCap {
+            let request = try makeRequest(
+                path: "notifications",
+                queryItems: [
+                    URLQueryItem(name: "per_page", value: String(Self.notificationsPerPage)),
+                    URLQueryItem(name: "page", value: String(page)),
+                ]
+            )
+            let (data, response) = try await executeWithResponse(request)
+            let batch = try Self.decoder.decode([GitHubNotification].self, from: data)
+            threads.append(contentsOf: batch.filter { seen.insert($0.id).inserted })
+            guard Self.hasNextPage(response) else { return threads }
+        }
+        let cap = Self.notificationsPageCap * Self.notificationsPerPage
+        Log.network.info("inbox truncated at \(cap, privacy: .public) threads")
+        return threads
     }
 
-    func checkRuns(repo: String, ref: String) async throws -> [CheckRun] {
-        let request = try makeRequest(path: "repos/\(repo)/commits/\(ref)/check-runs")
-        let data = try await execute(request)
-        return try Self.decoder.decode(CheckRunsResponse.self, from: data).checkRuns
+    /// Max pages of a commit's check runs to walk. Big monorepos run a few hundred.
+    static let checkRunsPageCap = 10
+    static let checkRunsPerPage = 100
+
+    func checkRuns(repo: String, ref: String) async throws -> CheckRunList {
+        var runs: [CheckRun] = []
+        // As with the inbox, a run that starts between two requests can push another onto the next
+        // page, where it comes back twice.
+        var seen = Set<Int>()
+        for page in 1...Self.checkRunsPageCap {
+            let request = try makeRequest(
+                path: "repos/\(repo)/commits/\(ref)/check-runs",
+                queryItems: [
+                    URLQueryItem(name: "per_page", value: String(Self.checkRunsPerPage)),
+                    URLQueryItem(name: "page", value: String(page)),
+                ]
+            )
+            let (data, response) = try await executeWithResponse(request)
+            let batch = try Self.decoder.decode(CheckRunsResponse.self, from: data).checkRuns
+            runs.append(contentsOf: batch.filter { seen.insert($0.id).inserted })
+            guard Self.hasNextPage(response) else { return CheckRunList(runs: runs) }
+        }
+        let cap = Self.checkRunsPageCap * Self.checkRunsPerPage
+        Log.network.info("check runs of \(repo, privacy: .public) truncated at \(cap, privacy: .public)")
+        return CheckRunList(runs: runs, isTruncated: true)
     }
 
     /// Max pages of starred repos to walk. `starredPerPage` (100) × this cap bounds how many
@@ -306,8 +382,17 @@ struct GitHubClient: GitHubAPI {
         return link.contains("rel=\"next\"")
     }
 
-    // MARK: - Request plumbing
+    /// Whether a successful answer left out organizations the token isn't authorized for:
+    /// `X-GitHub-SSO: partial-results; organizations=21955855,20582480`. (On a 403 the same header
+    /// says `required`, but that is an error like any other.)
+    private static func hidesOrganizations(_ response: HTTPURLResponse) -> Bool {
+        response.value(forHTTPHeaderField: "X-GitHub-SSO")?.lowercased().hasPrefix("partial-results") ?? false
+    }
+}
 
+// MARK: - Request plumbing
+
+extension GitHubClient {
     /// A JSON decoder configured the way every GitHub response expects.
     private static let decoder: JSONDecoder = {
         let decoder = JSONDecoder()
@@ -427,23 +512,31 @@ struct GitHubClient: GitHubAPI {
             }
             return (data, http)
         }
-        // A 403/429 carrying a rate-limit signal is distinct from a plain auth/permission failure:
-        // surface it as `.rateLimited` so the store backs off instead of re-polling into GitHub's
-        // secondary limit.
-        if http.statusCode == 403 || http.statusCode == 429 {
-            let remaining = http.value(forHTTPHeaderField: "X-RateLimit-Remaining")
-            // A secondary/abuse-limit 403 often carries neither `Remaining: 0` nor `Retry-After` —
-            // only an `X-RateLimit-Reset` and/or a "secondary rate limit"/"abuse" body. Treat those
-            // as rate limits too, or the store never backs off and keeps tripping the same limit.
-            if remaining == "0"
-                || http.value(forHTTPHeaderField: "Retry-After") != nil
-                || http.value(forHTTPHeaderField: "X-RateLimit-Reset") != nil
-                || Self.bodyMentionsRateLimit(data)
-            {
-                throw ClientError.rateLimited(until: Self.rateLimitReset(from: http))
-            }
+        // A rate limit is distinct from a plain auth/permission failure: surface it as
+        // `.rateLimited` so the store backs off instead of re-polling into GitHub's secondary limit.
+        if Self.isRateLimit(http, body: data) {
+            throw ClientError.rateLimited(until: Self.rateLimitReset(from: http))
         }
         throw ClientError.http(http.statusCode)
+    }
+
+    /// Whether a failed response is a rate limit. A 429 always is. A 403 is one only when it says
+    /// so: spent budget, `Retry-After`, or the body text of a secondary limit, which can come with
+    /// neither header. `X-RateLimit-Reset` alone is no signal — GitHub sends it on every response,
+    /// permission refusals included, and one refused endpoint would then stall all polling.
+    private static func isRateLimit(_ http: HTTPURLResponse, body: Data) -> Bool {
+        switch http.statusCode {
+        case 429: true
+        case 403:
+            isBudgetSpent(http)
+                || http.value(forHTTPHeaderField: "Retry-After") != nil
+                || bodyMentionsRateLimit(body)
+        default: false
+        }
+    }
+
+    private static func isBudgetSpent(_ http: HTTPURLResponse) -> Bool {
+        http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0"
     }
 
     /// Whether a 403 body reads as a secondary/abuse rate limit rather than a permission failure.
@@ -452,16 +545,18 @@ struct GitHubClient: GitHubAPI {
         return body.contains("secondary rate limit") || body.contains("abuse")
     }
 
-    /// When GitHub says access resumes, from `Retry-After` (relative seconds) or the absolute
-    /// `X-RateLimit-Reset` epoch; nil when neither header is present (the store then applies its
-    /// own ~60s default back-off).
+    /// When GitHub says access resumes: the `X-RateLimit-Reset` epoch once the budget is spent,
+    /// otherwise `Retry-After` (relative seconds). With budget left the epoch only says when the
+    /// hourly budget refills, which has nothing to do with this limit. nil when GitHub didn't say
+    /// (the store then applies its own ~60s default back-off).
     private static func rateLimitReset(from http: HTTPURLResponse) -> Date? {
-        if let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init) {
-            return Date().addingTimeInterval(retryAfter)
-        }
-        if let reset = http.value(forHTTPHeaderField: "X-RateLimit-Reset").flatMap(Double.init) {
+        if isBudgetSpent(http),
+           let reset = http.value(forHTTPHeaderField: "X-RateLimit-Reset").flatMap(Double.init)
+        {
             return Date(timeIntervalSince1970: reset)
         }
-        return nil
+        return http.value(forHTTPHeaderField: "Retry-After")
+            .flatMap(Double.init)
+            .map { Date().addingTimeInterval($0) }
     }
 }

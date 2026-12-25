@@ -55,7 +55,9 @@ struct GBSegmentedControl<Tag: Hashable>: View {
                     Capsule(style: .continuous)
                         .fill(Color(nsColor: .controlBackgroundColor))
                         .shadow(color: .black.opacity(0.12), radius: 1, y: 0.5)
-                        .matchedGeometryEffect(id: "pill", in: pill)
+                        // One shared id makes the pill slide. Under Reduce Motion each segment
+                        // has its own, so the pill fades out here and in there.
+                        .matchedGeometryEffect(id: reduceMotion ? AnyHashable(segment.tag) : "pill", in: pill)
                 }
             }
         }

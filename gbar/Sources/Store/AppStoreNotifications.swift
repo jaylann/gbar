@@ -17,40 +17,56 @@ extension AppStore {
 
     /// Mark the whole (account-scoped) inbox read via the bulk endpoint. Respects the active
     /// account filter; ignores the transient reason/search filters (the UI hides this action
-    /// while either is active). Pessimistic: drop an account's notifications only after its
-    /// PUT succeeds. Baselines self-heal on the next poll, so no explicit baseline reset needed.
+    /// while either is active). Covers everything up to the last inbox fetch, older threads beyond
+    /// the page cap included; what arrived since then was never shown and stays unread. Pessimistic:
+    /// drop an account's notifications only after its PUT succeeds.
     func markAllRead() async {
-        let scoped = accountFilter == nil ? accounts : accounts.filter { $0.id == accountFilter }
         var failed = false
-        var expired = false
-        for account in scoped {
-            guard notifications.contains(where: { $0.account.id == account.id && $0.notification.unread }),
-                  let token = tokenForAccount(account) else { continue }
-            let api = makeAPI(account.apiBaseURL, token)
+        for inbox in unreadInboxes() {
+            // The account may have been removed or replaced while another one had its turn.
+            guard accounts.contains(where: inbox.account.isSameIdentity) else { continue }
+            guard let api = actionAPI(for: inbox.account) else { continue }
             do {
-                try await api.markAllNotificationsRead()
-                dropNotifications(forAccount: account.id)
+                try await api.markAllNotificationsRead(lastReadAt: inbox.fetchedAt)
+                dropNotifications(inbox.threads)
             } catch {
                 // A 401 means this account's token is dead — flag it for reconnect, matching the
                 // per-thread mark-read and quick-action paths, instead of a generic failure.
                 if case .http(401) = error as? GitHubClient.ClientError {
-                    markSessionExpired(accountID: account.id)
-                    expired = true
+                    markSessionExpired(accountID: inbox.account.id)
                 } else {
                     failed = true
                 }
                 Log.network.error("mark all read failed: \(error.localizedDescription, privacy: .public)")
             }
         }
-        // Surface both signals when they co-occur: an expired account (actionable — offers a
-        // reconnect) alongside a generic failure on another account. Showing only the expired
-        // message would silently drop the generic failure.
-        if expired {
-            lastErrorMessage = failed
-                ? "Session expired — reconnect in Settings. Some notifications couldn't be marked read."
-                : "Session expired — reconnect in Settings."
-        } else {
-            lastErrorMessage = failed ? "Couldn't mark all notifications as read." : nil
+        // Beside an account that turned out to be expired: the menu shows this first, then that.
+        if failed { actionError = "Couldn't mark all notifications as read." }
+    }
+
+    /// One account's inbox as listed at some point, and when that list was requested.
+    private struct ListedInbox {
+        let account: Account
+        let threads: [AccountNotification]
+        let fetchedAt: Date
+    }
+
+    /// The inboxes with something to mark read, as they are on screen right now. Taken for all
+    /// accounts at once, because a poll can finish while one of them waits for its turn.
+    private func unreadInboxes() -> [ListedInbox] {
+        accounts.filter { accountFilter == nil || $0.id == accountFilter }.compactMap { account in
+            let threads = notifications.filter { $0.account.id == account.id }
+            guard threads.contains(where: \.notification.unread),
+                  let fetchedAt = inboxFetchedAt[account.id] else { return nil }
+            return ListedInbox(account: account, threads: threads, fetchedAt: fetchedAt)
+        }
+    }
+
+    /// Take threads that were just marked read out of the banner baseline: whatever happens in one
+    /// from now on is news again.
+    func forgetUnread(_ threads: [AccountNotification]) {
+        for thread in threads {
+            inboxBaselines[thread.account.id]?.unread.removeValue(forKey: thread.notification.id)
         }
     }
 
@@ -60,45 +76,61 @@ extension AppStore {
     /// then advance the per-`(account, query)` baseline. Only successfully-loaded `(account, query)`
     /// slices are touched; failed ones keep their previous baseline entries so recovery is quiet.
     func notifyNewSectionItems(loads: [Account.ID: AccountLoad], queries: [SearchQuery.Section]) {
-        let previousItemKeys = seenSectionItemKeys.reduce(into: Set<String>()) { acc, entry in
-            acc.insert(Self.dropQueryComponent(entry))
-        }
-        var newBaseline = seenSectionItemKeys
-        var newSeeded = seededSectionKeys
+        let runnable = queries.filter(\.isRunnable)
+        let runnableIDs = Set(runnable.map(\.id))
+        // A query that no longer runs is forgotten, so it starts over if it ever comes back.
+        var baselines = sectionBaselines.filter { runnableIDs.contains($0.key.queryID) }
+        // New only if unseen across *every* section last poll, deduped within this poll.
+        var knownKeys = sectionBaselines.values.reduce(into: Set<String>()) { $0.formUnion($1.itemKeys) }
         var candidates: [AccountItem] = []
-        var candidateKeys = Set<String>()
         var didLoadAnySection = false
 
         for account in accounts {
             guard let load = loads[account.id] else { continue }
-            for query in queries where query.isRunnable {
+            for query in runnable {
                 // A missing key means the query failed for this account — leave its baseline slice
                 // intact and don't seed it, so it can't drop out and re-fire on recovery.
-                guard let issues = load.sections[query.id] else { continue }
+                guard let answer = load.sections[query.id] else { continue }
                 didLoadAnySection = true
-                let sectionKey = "\(account.id)\n\(query.id)"
-                let wasSeeded = seededSectionKeys.contains(sectionKey)
+                let slice = SectionKey(accountID: account.id, queryID: query.id)
+                let previous = sectionBaselines[slice].flatMap { $0.query == query.query ? $0 : nil }
+                baselines[slice] = Self.nextBaseline(for: query, account: account, answer: answer, after: previous)
 
-                // Replace this slice's baseline contribution with the fresh items.
-                newBaseline = newBaseline.filter { !$0.hasPrefix(sectionKey + "\n") }
-                for issue in issues {
-                    newBaseline.insert("\(sectionKey)\n\(issue.id)")
-                }
-                newSeeded.insert(sectionKey)
-
-                guard wasSeeded else { continue } // first load seeds silently
-                for issue in issues {
+                // The first answer to a question seeds silently, and so does the one after it if the
+                // first was incomplete.
+                guard previous?.isSeeded == true else { continue }
+                for issue in answer.items {
                     let itemKey = NotificationDiff.sectionItemKey(account: account, issue: issue)
-                    // New only if unseen across *every* section last poll, deduped within this poll.
-                    guard !previousItemKeys.contains(itemKey), candidateKeys.insert(itemKey).inserted else { continue }
+                    guard knownKeys.insert(itemKey).inserted else { continue }
                     candidates.append(AccountItem(account: account, issue: issue))
                 }
             }
         }
 
-        seenSectionItemKeys = newBaseline
-        seededSectionKeys = newSeeded
+        sectionBaselines = baselines
         postSectionBanners(candidates, didLoadAnySection: didLoadAnySection)
+    }
+
+    /// What to compare a section slice's next answer with. An incomplete answer says nothing about
+    /// the items it leaves out, so those stay known instead of coming back as new. For the same reason
+    /// it isn't enough to start from. Two are, because a search that is too broad never gets a
+    /// complete one, and would otherwise stay silent for good.
+    private static func nextBaseline(
+        for query: SearchQuery.Section,
+        account: Account,
+        answer: SearchResponse,
+        after previous: SectionBaseline?
+    )
+    -> SectionBaseline {
+        let keys = Set(answer.items.map { NotificationDiff.sectionItemKey(account: account, issue: $0) })
+        guard answer.isIncomplete else {
+            return SectionBaseline(query: query.query, itemKeys: keys, isSeeded: true)
+        }
+        return SectionBaseline(
+            query: query.query,
+            itemKeys: keys.union(previous?.itemKeys ?? []),
+            isSeeded: previous != nil
+        )
     }
 
     /// Emit a banner for each genuinely-new section item, applying the recency gate, and advance
@@ -131,34 +163,21 @@ extension AppStore {
 
     // MARK: - Inbox
 
-    /// Diff freshly-loaded inbox threads against the baseline and post a banner per newly-unread
-    /// thread, then advance the per-account unread baseline. Only accounts whose inbox fetch
-    /// succeeded are touched — a failed inbox keeps its baseline so recovery stays quiet.
+    /// Post a banner per inbox thread with news since the last look, then advance the account's
+    /// baseline. Only for accounts whose inbox fetch succeeded, so a failed poll doesn't make old
+    /// threads look new.
     func notifyNewInboxItems(loads: [Account.ID: AccountLoad]) {
-        let previousUnread = lastUnreadInboxKeys
-        var newBaseline = lastUnreadInboxKeys
-        var newSeeded = seededInboxAccounts
         var candidates: [AccountNotification] = []
 
         for account in accounts {
             guard let load = loads[account.id], load.notificationsSucceeded else { continue }
-            let wasSeeded = seededInboxAccounts.contains(account.id)
+            let previous = inboxBaselines[account.id]
+            inboxBaselines[account.id] = NotificationDiff.nextBaseline(previous: previous, threads: load.notifications)
 
-            // Replace this account's unread contribution with the fresh set.
-            newBaseline = newBaseline.filter { !$0.hasPrefix(account.id + "\n") }
-            newBaseline.formUnion(NotificationDiff.unreadKeys(account: account, notifications: load.notifications))
-            newSeeded.insert(account.id)
-
-            guard wasSeeded else { continue } // first load seeds silently
-            let tagged = load.notifications.map { AccountNotification(account: account, notification: $0) }
-            candidates.append(contentsOf: NotificationDiff.newNotifications(
-                previousUnreadKeys: previousUnread,
-                current: tagged
-            ))
+            guard let previous else { continue } // first load seeds silently
+            candidates += NotificationDiff.newNotifications(since: previous, in: load.notifications)
+                .map { AccountNotification(account: account, notification: $0) }
         }
-
-        lastUnreadInboxKeys = newBaseline
-        seededInboxAccounts = newSeeded
 
         guard notificationsEnabled, notifyInbox else { return }
         for item in candidates {
@@ -175,17 +194,17 @@ extension AppStore {
     /// Post a banner when a PR's CI reaches a new terminal pass/fail state, then advance the
     /// per-`(account, PR)` baseline. The `previous == nil` guard in `checkStatusChanged` keeps the
     /// first observation quiet, so this needs no separate seeding gate.
-    func notifyCheckStatusChange(key: PRCheckKey, pr: SearchIssue, newStatus: CIStatus) {
-        let previous = lastCheckStatus[key]
-        if notificationsEnabled, notifyChecks, NotificationDiff.checkStatusChanged(previous: previous, new: newStatus) {
-            let passed = newStatus == .success
+    func notifyCheckStatusChange(key: PRCheckKey, pr: SearchIssue, new: NotificationDiff.CheckBaseline) {
+        let previous = checkBaselines[key]
+        if notificationsEnabled, notifyChecks, NotificationDiff.checkStatusChanged(previous: previous, new: new) {
+            let passed = new.status == .success
             notifier?.post(
                 title: passed ? "CI passed" : "CI failed",
                 body: "\(pr.repositorySlug) #\(pr.number): \(pr.title)",
                 url: URL(string: pr.htmlURL)
             )
         }
-        lastCheckStatus[key] = newStatus
+        checkBaselines[key] = NotificationDiff.nextBaseline(previous: previous, new: new)
     }
 
     // MARK: - Authorization
@@ -213,31 +232,25 @@ extension AppStore {
     // MARK: - Baseline lifecycle
 
     /// Wipe every notification baseline — used on sign-out so the next sign-in re-seeds silently.
+    /// What each token turned out not to see goes with it.
     func resetNotificationBaselines() {
-        seenSectionItemKeys = []
-        seededSectionKeys = []
-        lastUnreadInboxKeys = []
-        seededInboxAccounts = []
-        lastCheckStatus = [:]
+        inboxFetchedAt = [:]
+        inboxInaccessibleAccounts = []
+        ssoLimitedAccounts = []
+        sectionBaselines = [:]
+        inboxBaselines = [:]
+        checkBaselines = [:]
         lastSectionPollDate = nil
     }
 
     /// Drop one account's baseline entries — used when removing a single account so re-adding it
-    /// re-seeds silently and the sets don't leak.
+    /// re-seeds silently and nothing of it is left behind.
     func pruneNotificationBaselines(accountID: Account.ID) {
-        let prefix = accountID + "\n"
-        seenSectionItemKeys = seenSectionItemKeys.filter { !$0.hasPrefix(prefix) }
-        seededSectionKeys = seededSectionKeys.filter { !$0.hasPrefix(prefix) }
-        lastUnreadInboxKeys = lastUnreadInboxKeys.filter { !$0.hasPrefix(prefix) }
-        seededInboxAccounts.remove(accountID)
-        lastCheckStatus = lastCheckStatus.filter { $0.key.accountID != accountID }
-    }
-
-    /// Reduce a `"<account>\n<query>\n<issue>"` baseline entry to `"<account>\n<issue>"` — the
-    /// cross-section identity used to decide whether an item is new anywhere.
-    private static func dropQueryComponent(_ entry: String) -> String {
-        let parts = entry.split(separator: "\n", omittingEmptySubsequences: false)
-        guard parts.count == 3 else { return entry }
-        return "\(parts[0])\n\(parts[2])"
+        inboxFetchedAt[accountID] = nil
+        inboxInaccessibleAccounts.remove(accountID)
+        ssoLimitedAccounts.remove(accountID)
+        sectionBaselines = sectionBaselines.filter { $0.key.accountID != accountID }
+        inboxBaselines[accountID] = nil
+        checkBaselines = checkBaselines.filter { $0.key.accountID != accountID }
     }
 }

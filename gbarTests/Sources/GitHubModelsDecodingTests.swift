@@ -179,6 +179,24 @@ final class GitHubModelsDecodingTests: XCTestCase {
         XCTAssertEqual(run.runNumber, 17)
     }
 
+    /// GitHub documents `name` as nullable. One such run used to hide every run of its repo.
+    func testWorkflowRunWithoutANameKeepsItsSiblings() throws {
+        func run(_ id: Int, name: String) -> String {
+            """
+            {"id": \(id), "name": \(name), "event": "push", "status": "completed", "conclusion": "success",
+             "html_url": "https://github.com/octo/repo/actions/runs/\(id)", "run_number": 1,
+             "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:05:00Z"}
+            """
+        }
+        let response = try decode(WorkflowRunsResponse.self, """
+        {"workflow_runs": [\(run(1, name: "null")), \(run(2, name: "\"CI\""))]}
+        """)
+
+        XCTAssertEqual(response.workflowRuns.map(\.id), [1, 2])
+        XCTAssertEqual(response.workflowRuns.last?.name, "CI")
+        XCTAssertFalse(try XCTUnwrap(response.workflowRuns.first).name.isEmpty, "the row needs a title")
+    }
+
     func testReleaseDecodesDraftWithNullFields() throws {
         let release = try decode(Release.self, """
         {
