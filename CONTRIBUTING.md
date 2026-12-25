@@ -59,5 +59,10 @@ merge commit** — squashing it re-diverges the branches.
 
 If the DMG job fails, the release stays a draft and the previous version stays the latest one.
 Re-run the failed job, or run the **release** action by hand with the tag (`vX.Y.Z`) as input.
-That also rebuilds the DMG of a release that is already public. Rebuilding an older version
-leaves the latest release and the cask alone.
+If the tag job fails after it pushed the tag, only the run with the tag helps, and you
+back-merge `main` into `stage` yourself.
+
+The same run also rebuilds the DMG of a release that is already public. It replaces the file in
+place, so the download is missing for a moment, and until a re-run if the upload fails.
+Rebuilding an older version leaves the latest release and the cask alone. The rebuilt app has
+to pass the smoke test on the current macOS, which v0.6.0, for example, doesn't.

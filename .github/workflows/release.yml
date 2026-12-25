@@ -12,10 +12,17 @@ name: release
 #
 # Bump `marketingVersion` in Project.swift before promoting to cut a new release.
 #
-# If the dmg job fails, the release stays a draft. Re-run the failed job, or run this workflow
-# by hand with that tag as input ("Run workflow"). That works for any existing tag: it rebuilds
-# the .dmg, replaces the uploaded one and publishes the release if it's still a draft. Without
-# a tag, a manual run does the same as a push to `main`.
+# Finishing or rebuilding a release: run this workflow by hand with its tag as input ("Run
+# workflow"). That builds the tag's .dmg again, uploads it and publishes the release if it isn't
+# public yet. Without a tag, a manual run does the same as a push to `main`.
+#   - The dmg job failed: the release stays a draft. Re-running the failed job is enough, too.
+#   - The tag job failed after pushing the tag: running it again only fails with a hint, because
+#     the tag now exists. Run with the tag instead. That skips the back-merge into `stage`, so
+#     do that one by hand.
+#   - The release is already public: its .dmg is replaced in place. The download is missing for
+#     a moment, and if the upload fails, until a re-run succeeds.
+# The rebuilt app has to pass the smoke test on the current macOS, and not every old version
+# does: v0.6.0 crashes on its first launch on macOS 26.
 
 on:
   push:
@@ -23,7 +30,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Rebuild the DMG of this existing tag, e.g. v0.6.0 (empty = release the version in Project.swift)"
+        description: "Rebuild the DMG of this existing tag, e.g. v1.2.3 (empty = release the version in Project.swift)"
         type: string
         required: false
 
@@ -60,12 +67,14 @@ jobs:
       # Decides what this run does, as two outputs:
       #   create  tag the version in Project.swift and sync stage (only when the tag is new)
       #   build   build and publish the .dmg (a new tag, or a rebuild asked for by hand)
+      # Both are false when the version is already out, i.e. `main` moved without a version bump.
       # The tag input is free text: it reaches the script through env only, must look like a
       # version tag, and isn't echoed back before that check (a line break in it could forge a
       # workflow command).
       - name: Resolve tag
         id: resolve
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           tag_exists() { git rev-parse --quiet --verify "refs/tags/$1" >/dev/null; }
@@ -94,8 +103,15 @@ jobs:
             fi
             CREATE=false BUILD=true
           elif tag_exists "$TAG"; then
+            # An earlier run may have died between pushing the tag and publishing. Skipping then
+            # would end green without a release. If gh itself fails, the step stops right here.
+            PUBLISHED=$(gh release list --exclude-drafts --limit 1000 --json tagName --jq '.[].tagName')
+            if ! grep -qxF "$TAG" <<< "$PUBLISHED"; then
+              echo "::error::tag $TAG exists, but its release is not published. If no other run is still building it, run this workflow with $TAG as the tag input."
+              exit 1
+            fi
             CREATE=false BUILD=false
-            echo "tag $TAG already exists — skipping (run this workflow with that tag to rebuild its DMG)"
+            echo "$TAG is already released — nothing to do"
           else
             CREATE=true BUILD=true
           fi
@@ -148,8 +164,11 @@ jobs:
               --generate-notes
           fi
 
+      # Best-effort like the sync below, its only user: a failure here must not keep the dmg job
+      # from running. The sync then tries GITHUB_TOKEN, as in a fork without the bot.
       - name: Mint release-bot token
         if: steps.resolve.outputs.create == 'true' && env.HAS_BOT == 'true'
+        continue-on-error: true
         id: bot-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
@@ -332,6 +351,9 @@ jobs:
       # Upload the versioned DMG plus a stable-named copy, so
       # releases/latest/download/gbar.dmg is a permanent direct-download URL
       # (the landing page's Download button points at it).
+      # --clobber deletes the old files before it uploads the new ones. Nobody sees that on a
+      # draft, but a public release has no download for that moment, and none at all if the
+      # upload fails: re-run the job then.
       - name: Upload DMG to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
