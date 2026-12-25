@@ -68,8 +68,8 @@ extension AppStore {
     }
 
     /// Refresh on the app's own initiative: the menu opened (see `refreshForOpenedMenu`), the Mac
-    /// woke up, the network came back. Does nothing while GitHub is limiting us, since another round only prolongs
-    /// that. The
+    /// woke up, the network came back. Does nothing while GitHub is limiting us, since another round
+    /// only prolongs that. The refresh button calls `refresh()` and always goes through.
     /// refresh button calls `refresh()` and always goes through.
     func refreshUnlessLimited(force: Bool = false) async {
         guard !isRateLimited else { return }
