@@ -1,9 +1,10 @@
 import SwiftUI
 
 /// The Watchlist settings pane: the curated set of `owner/name` repos whose GitHub Actions runs
-/// and releases feed the menu's Actions and Releases tabs. Repos are added through a single
+/// and releases feed the menu's CI and Releases tabs. Repos are added through a single
 /// validated input up top (invalid or duplicate slugs get inline feedback, never appended);
-/// existing entries render as read-only rows with hover-revealed reorder/delete controls.
+/// existing entries render as read-only rows with hover-revealed reorder/delete controls, and say
+/// so when gbar doesn't follow them.
 /// Deliberately the *only* scope for those tabs (not the starred set), so the per-repo request
 /// fan-out stays bounded.
 struct WatchlistPane: View {
@@ -34,7 +35,7 @@ struct WatchlistPane: View {
                     title: "Watched repos",
                     count: store.watchlist.isEmpty ? nil : store.watchlist.count
                 )
-                Text("gbar follows each repo's Actions runs and releases — they fill the Actions and Releases tabs.")
+                Text("gbar follows each repo's workflow runs and releases. They fill the CI and Releases tabs.")
                     .font(Theme.Typography.caption)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, Theme.Spacing.md)
@@ -47,7 +48,7 @@ struct WatchlistPane: View {
                     EmptyStateView(
                         intent: .neutral,
                         title: "No watched repos",
-                        message: "Add a repo above to follow its Actions runs and releases."
+                        message: "Add a repo above to follow its workflow runs and releases."
                     )
                 } else {
                     let entries = keyedEntries
@@ -58,7 +59,7 @@ struct WatchlistPane: View {
                     }
                     .padding(.horizontal, Theme.Spacing.md)
                     // Rows are identity-keyed, so reorders/deletes glide instead of snapping.
-                    .animation(Motion.respecting(reduceMotion, Motion.spring), value: entries.map(\.key))
+                    .animation(Motion.moving(reduceMotion, Motion.spring), value: entries.map(\.key))
                 }
             }
             .padding(.horizontal, Theme.Spacing.sm)
@@ -83,8 +84,10 @@ struct WatchlistPane: View {
             }
             if let addHint {
                 ValidationHint(message: addHint)
+                    .transition(Motion.reveal(reduceMotion))
             }
         }
+        .animation(Motion.moving(reduceMotion, Motion.spring), value: addHint)
     }
 
     private func addRepo() {
@@ -107,64 +110,53 @@ struct WatchlistPane: View {
     // MARK: Rows
 
     private func repoRow(index: Int, entry: String) -> some View {
-        let count = store.watchlist.count
-        let isValid = AppStore.normalizedSlug(entry) != nil
+        let problem = problem(with: entry)
+        let actions = ListRowActions(
+            index: index,
+            count: store.watchlist.count,
+            removeTitle: "Remove repo",
+            moveUp: { store.moveWatchRepo(from: IndexSet(integer: index), to: index - 1) },
+            moveDown: { store.moveWatchRepo(from: IndexSet(integer: index), to: index + 2) },
+            remove: { store.deleteWatchRepo(at: IndexSet(integer: index)) }
+        )
         return HoverRow(trailingAccessory: {
-            rowControls(index: index, count: count)
+            ListRowControls(actions: actions)
         }, content: {
             HStack(spacing: Theme.Spacing.sm) {
-                Image(systemName: "shippingbox")
+                Image(systemName: problem == nil ? "shippingbox" : "exclamationmark.triangle.fill")
                     .font(Theme.Typography.caption)
-                    .foregroundStyle(.secondary)
-                Text(entry.isEmpty ? "(blank)" : entry)
-                    .font(Theme.Typography.mono)
-                    .foregroundStyle(isValid ? .primary : .secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                // Legacy persisted entries can predate the validated add field — keep them
-                // flagged (and deletable) rather than silently skipped.
-                if !isValid {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(Theme.Typography.caption)
-                        .foregroundStyle(Theme.Palette.pending)
-                        .gbTooltip("Not a valid owner/name — this entry is skipped.")
-                        .accessibilityLabel("Invalid repo")
+                    .foregroundStyle(problem == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(Theme.Palette.pending))
+                    .frame(width: 16)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(entry.isEmpty ? "(blank)" : entry)
+                        .font(Theme.Typography.mono)
+                        .foregroundStyle(problem == nil ? .primary : .secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let problem {
+                        Text(problem)
+                            .font(Theme.Typography.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Spacer(minLength: 0)
             }
         })
+        .accessibilityElement(children: .combine)
+        .listRowActions(actions)
     }
 
-    private func rowControls(index: Int, count: Int) -> some View {
-        HStack(spacing: 2) {
-            Button {
-                store.moveWatchRepo(from: IndexSet(integer: index), to: index - 1)
-            } label: {
-                Image(systemName: "chevron.up")
-            }
-            .buttonStyle(GBButtonStyle(variant: .icon))
-            .disabled(index == 0)
-            .gbTooltip("Move up")
-            .accessibilityLabel("Move up")
-
-            Button {
-                store.moveWatchRepo(from: IndexSet(integer: index), to: index + 2)
-            } label: {
-                Image(systemName: "chevron.down")
-            }
-            .buttonStyle(GBButtonStyle(variant: .icon))
-            .disabled(index >= count - 1)
-            .gbTooltip("Move down")
-            .accessibilityLabel("Move down")
-
-            Button(role: .destructive) {
-                store.deleteWatchRepo(at: IndexSet(integer: index))
-            } label: {
-                Image(systemName: "trash")
-            }
-            .buttonStyle(GBButtonStyle(variant: .icon))
-            .gbTooltip("Remove repo")
-            .accessibilityLabel("Remove repo")
+    /// Why an entry has nothing in the menu, or nil when gbar follows it.
+    private func problem(with entry: String) -> String? {
+        // Legacy persisted entries can predate the validated add field — keep them flagged (and
+        // deletable) rather than silently skipped.
+        guard AppStore.normalizedSlug(entry) != nil else { return "Skipped, because it isn't an owner/name." }
+        return switch store.watchRepoIssue(entry) {
+        case .overCap: "Not followed. gbar follows the first \(AppStore.reposScanCap) repos in this list."
+        case .notFound: "Not found. Check the name, and that one of your accounts can see it."
+        case nil: nil
         }
     }
 }

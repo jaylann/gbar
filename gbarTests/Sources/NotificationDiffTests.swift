@@ -8,81 +8,23 @@ final class NotificationDiffTests: XCTestCase {
         try Account(login: login, avatarURL: nil, kind: .oauth, apiBaseURL: XCTUnwrap(URL(string: host)))
     }
 
-    private func note(_ acct: Account, _ notification: GitHubNotification) -> AccountNotification {
-        AccountNotification(account: acct, notification: notification)
-    }
-
-    private func item(_ acct: Account, _ issue: SearchIssue) -> AccountItem {
-        AccountItem(account: acct, issue: issue)
-    }
-
     // MARK: - Inbox
 
     func testNewNotificationsReturnsOnlyUnseenUnreadThreads() throws {
-        let a = try account()
-        let current = [
-            note(a, .stub(id: "1", unread: true)),
-            note(a, .stub(id: "2", unread: true)),
-            note(a, .stub(id: "3", unread: false)), // read — never notified
-        ]
-        let previous: Set = [NotificationDiff.inboxKey(account: a, notification: .stub(id: "1"))]
-
-        let new = NotificationDiff.newNotifications(previousUnreadKeys: previous, current: current)
-
-        XCTAssertEqual(new.map(\.notification.id), ["2"]) // 1 already seen, 3 is read
-    }
-
-    func testNewNotificationsReNotifiesAThreadThatBecameUnreadAgain() throws {
-        let a = try account()
-        // Thread "5" was read last poll (not in the unread baseline) and is unread now.
-        let current = [note(a, .stub(id: "5", unread: true))]
-
-        let new = NotificationDiff.newNotifications(previousUnreadKeys: [], current: current)
-
-        XCTAssertEqual(new.map(\.notification.id), ["5"])
-    }
-
-    func testNewNotificationsScopesKeysByAccount() throws {
-        let alice = try account("alice")
-        let bob = try account("bob")
-        // The same thread id "1" is unread on both accounts; only alice's is already seen.
-        let current = [note(alice, .stub(id: "1", unread: true)), note(bob, .stub(id: "1", unread: true))]
-        let previous: Set = [NotificationDiff.inboxKey(account: alice, notification: .stub(id: "1"))]
-
-        let new = NotificationDiff.newNotifications(previousUnreadKeys: previous, current: current)
-
-        XCTAssertEqual(new.map(\.account.login), ["bob"]) // bob's "1" is not the same key as alice's
-    }
-
-    func testUnreadKeysTracksOnlyUnreadThreads() throws {
-        let a = try account()
-        let notes: [GitHubNotification] = [
-            .stub(id: "1", unread: true),
-            .stub(id: "2", unread: false),
-            .stub(id: "3", unread: true),
+        let threshold = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-01-01T12:00:00Z"))
+        let threads: [GitHubNotification] = [
+            .stub(id: "1", updatedAt: "2026-01-01T12:00:00Z"), // what the threshold came from
+            .stub(id: "2", updatedAt: "2026-01-01T12:00:01Z"),
+            .stub(id: "3", unread: false, updatedAt: "2026-01-01T13:00:00Z"), // read — never notified
+            .stub(id: "4", updatedAt: "2025-06-01T00:00:00Z"), // merely paged in
         ]
 
-        XCTAssertEqual(
-            NotificationDiff.unreadKeys(account: a, notifications: notes),
-            [
-                NotificationDiff.inboxKey(account: a, notification: .stub(id: "1")),
-                NotificationDiff.inboxKey(account: a, notification: .stub(id: "3")),
-            ]
-        )
+        let new = NotificationDiff.newNotifications(after: threshold, in: threads)
+
+        XCTAssertEqual(new.map(\.id), ["2"])
     }
 
     // MARK: - Sections
-
-    func testNewSectionItemsFindsUnseenKeysAndDedupesAcrossSections() throws {
-        let a = try account()
-        // id 2 repeats (as if across sections); id 3 is new; id 1 already seen.
-        let items = [item(a, .stub(id: 1)), item(a, .stub(id: 2)), item(a, .stub(id: 2)), item(a, .stub(id: 3))]
-        let previous: Set = [NotificationDiff.sectionItemKey(account: a, issue: .stub(id: 1))]
-
-        let new = NotificationDiff.newSectionItems(previousKeys: previous, items: items)
-
-        XCTAssertEqual(new.map(\.issue.id), [2, 3]) // 1 seen; 2 deduped to a single entry
-    }
 
     func testSectionItemKeyScopesByAccount() throws {
         let alice = try account("alice")
@@ -139,24 +81,42 @@ final class NotificationDiffTests: XCTestCase {
 
     // MARK: - CI status
 
+    private func ci(_ status: CIStatus, on sha: String = "aaa") -> NotificationDiff.CheckBaseline {
+        NotificationDiff.CheckBaseline(status: status, headSHA: sha)
+    }
+
     func testCheckStatusChangedNotifiesOnPendingToSuccess() {
-        XCTAssertTrue(NotificationDiff.checkStatusChanged(previous: .pending, new: .success))
+        XCTAssertTrue(NotificationDiff.checkStatusChanged(previous: ci(.pending), new: ci(.success)))
     }
 
     func testCheckStatusChangedNotifiesOnSuccessToFailure() {
-        XCTAssertTrue(NotificationDiff.checkStatusChanged(previous: .success, new: .failure))
+        XCTAssertTrue(NotificationDiff.checkStatusChanged(previous: ci(.success), new: ci(.failure)))
     }
 
     func testCheckStatusChangedIgnoresUnchangedTerminalStatus() {
-        XCTAssertFalse(NotificationDiff.checkStatusChanged(previous: .success, new: .success))
+        XCTAssertFalse(NotificationDiff.checkStatusChanged(previous: ci(.success), new: ci(.success)))
+    }
+
+    func testCheckStatusChangedNotifiesOnTheSameResultForANewCommit() {
+        XCTAssertTrue(NotificationDiff.checkStatusChanged(previous: ci(.failure), new: ci(.failure, on: "bbb")))
     }
 
     func testCheckStatusChangedIgnoresFirstObservation() {
         // No prior status → first time we've seen this PR's CI; stay quiet.
-        XCTAssertFalse(NotificationDiff.checkStatusChanged(previous: nil, new: .failure))
+        XCTAssertFalse(NotificationDiff.checkStatusChanged(previous: nil, new: ci(.failure)))
     }
 
     func testCheckStatusChangedIgnoresNonTerminalNewStatus() {
-        XCTAssertFalse(NotificationDiff.checkStatusChanged(previous: .success, new: .pending))
+        XCTAssertFalse(NotificationDiff.checkStatusChanged(previous: ci(.success), new: ci(.pending)))
+        XCTAssertFalse(NotificationDiff.checkStatusChanged(previous: ci(.success), new: ci(.pending, on: "bbb")))
+    }
+
+    func testNeutralOnlyReplacesABaselineForANewCommit() {
+        let passed = ci(.success)
+        XCTAssertEqual(NotificationDiff.nextBaseline(previous: passed, new: ci(.neutral)), passed)
+        XCTAssertEqual(NotificationDiff.nextBaseline(previous: passed, new: ci(.pending)), ci(.pending))
+        let next = ci(.neutral, on: "bbb")
+        XCTAssertEqual(NotificationDiff.nextBaseline(previous: passed, new: next), next)
+        XCTAssertEqual(NotificationDiff.nextBaseline(previous: nil, new: next), next)
     }
 }

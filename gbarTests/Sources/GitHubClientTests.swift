@@ -97,7 +97,7 @@ final class GitHubClientTests: XCTestCase {
         }
 
         let client = try makeClient()
-        let items = try await client.searchIssues("is:open is:pr")
+        let items = try await client.searchIssues("is:open is:pr").items
 
         XCTAssertEqual(items.count, 1)
         let first = try XCTUnwrap(items.first)
@@ -165,7 +165,9 @@ final class GitHubClientTests: XCTestCase {
         }
 
         let client = try makeClient()
-        let runs = try await client.checkRuns(repo: "octo/repo", ref: "deadbeef")
+        let list = try await client.checkRuns(repo: "octo/repo", ref: "deadbeef")
+        let runs = list.runs
+        XCTAssertFalse(list.isTruncated)
 
         XCTAssertEqual(pathBox.path, "/repos/octo/repo/commits/deadbeef/check-runs")
         XCTAssertEqual(runs.count, 2)
@@ -438,7 +440,7 @@ final class GitHubClientTests: XCTestCase {
         }
 
         let client = try makeClient()
-        let items = try await client.searchIssues("is:open is:pr")
+        let items = try await client.searchIssues("is:open is:pr").items
         XCTAssertEqual(items.count, 1)
         XCTAssertEqual(items.first?.number, 42)
     }

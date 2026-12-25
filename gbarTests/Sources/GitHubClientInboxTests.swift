@@ -114,8 +114,9 @@ final class GitHubClientInboxTests: XCTestCase {
     }
 }
 
-/// The query items of every request a paginated call made, in order.
-private final class QueryLog: @unchecked Sendable {
+/// The query items of every request a paginated call made, in order. Shared by the topic files that
+/// test paging.
+final class QueryLog: @unchecked Sendable {
     private let lock = NSLock()
     private var requests: [[URLQueryItem]] = []
 

@@ -3,16 +3,22 @@ import SwiftUI
 /// The Queries settings pane: an editor for the menu's saved-search sections. Queries render as
 /// compact summary rows — title, the search in mono beneath, and a routing tag — that expand
 /// one at a time into an inline editor (title, search, tab routing). Reorder/delete controls
-/// reveal on hover, so the resting list stays scannable. Every edit writes straight back into
-/// `store.savedQueries`, whose `didSet` persists it.
+/// reveal on hover, so the resting list stays scannable; a right-click has them too. The editor
+/// works on a draft (`QueryEditor`) that is saved on Done, on Return, and whenever the editor goes
+/// out of sight, so a poll never runs a half-typed search and nothing typed gets lost.
 struct QueriesPane: View {
-    @Bindable var store: AppStore
+    let store: AppStore
 
-    /// The id of the query currently open for editing; nil = all collapsed.
-    @State private var expandedID: String?
+    @State private var editor: QueryEditor
     @FocusState private var focusedTitleID: String?
     @FocusState private var queryFieldFocused: Bool
+    @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(store: AppStore, editor: QueryEditor? = nil) {
+        self.store = store
+        _editor = State(initialValue: editor ?? QueryEditor(store: store))
+    }
 
     var body: some View {
         ScrollView {
@@ -33,48 +39,72 @@ struct QueriesPane: View {
                         message: "Add a search to give the menu a section of its own."
                     )
                 } else {
-                    VStack(spacing: 2) {
-                        ForEach(Array(store.savedQueries.enumerated()), id: \.element.id) { index, section in
-                            if section.id == expandedID {
-                                queryEditor(index: index)
-                            } else {
-                                queryRow(index: index, section: section)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, Theme.Spacing.md)
-                    // Rows are id-keyed, so reorders/deletes glide instead of snapping.
-                    .animation(Motion.respecting(reduceMotion, Motion.spring), value: store.savedQueries.map(\.id))
+                    queryList
                 }
 
-                Button {
-                    store.addSavedQuery()
-                    // Open the fresh query for editing right away, title field focused.
-                    let newID = store.savedQueries.last?.id
-                    withAnimation(Motion.respecting(reduceMotion, Motion.spring)) { expandedID = newID }
-                    focusedTitleID = newID
-                } label: {
-                    Label("Add saved query", systemImage: "plus.circle")
-                }
-                .buttonStyle(GBButtonStyle(variant: .ghost))
-                .padding(.horizontal, Theme.Spacing.md)
-                .padding(.top, Theme.Spacing.xs)
+                listFooter
+                    .padding(.horizontal, Theme.Spacing.md)
+                    .padding(.top, Theme.Spacing.xs)
             }
             .padding(.horizontal, Theme.Spacing.sm)
             .padding(.vertical, Theme.Spacing.md)
         }
+        // Every way out of sight saves the draft. The other settings tabs keep this pane alive but
+        // disabled, and closing the window or quitting doesn't necessarily take the view down.
+        .onDisappear { editor.commit() }
+        .onChange(of: isEnabled) { if !isEnabled { editor.commit() } }
+        .onWindowClose { editor.commit() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            editor.commit()
+        }
+    }
+
+    private var queryList: some View {
+        VStack(spacing: 2) {
+            ForEach(Array(store.savedQueries.enumerated()), id: \.element.id) { index, section in
+                if let draft = editor.draft, draft.id == section.id {
+                    queryEditor(draft)
+                } else {
+                    queryRow(index: index, section: section)
+                }
+            }
+        }
+        .padding(.horizontal, Theme.Spacing.md)
+        // Rows are id-keyed, so reorders/deletes glide instead of snapping.
+        .animation(Motion.moving(reduceMotion, Motion.spring), value: store.savedQueries.map(\.id))
+    }
+
+    private var listFooter: some View {
+        HStack(spacing: Theme.Spacing.sm) {
+            Button {
+                // Open the fresh query for editing right away, title field focused.
+                focusedTitleID = withAnimation(Motion.moving(reduceMotion, Motion.spring)) { editor.add() }
+            } label: {
+                Label("Add saved query", systemImage: "plus.circle")
+            }
+            if !store.missingDefaultQueries.isEmpty {
+                Button {
+                    withAnimation(Motion.moving(reduceMotion, Motion.spring)) { store.restoreDefaultQueries() }
+                } label: {
+                    Label("Restore default queries", systemImage: "arrow.counterclockwise")
+                }
+                .transition(Motion.reveal(reduceMotion, from: .trailing))
+            }
+        }
+        .buttonStyle(GBButtonStyle(variant: .ghost))
+        .animation(Motion.moving(reduceMotion, Motion.spring), value: store.missingDefaultQueries.isEmpty)
     }
 
     // MARK: Collapsed row
 
     private func queryRow(index: Int, section: SearchQuery.Section) -> some View {
-        let count = store.savedQueries.count
         let untitled = section.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let actions = rowActions(index: index, id: section.id)
         return Button {
-            withAnimation(Motion.respecting(reduceMotion, Motion.spring)) { expandedID = section.id }
+            withAnimation(Motion.moving(reduceMotion, Motion.spring)) { editor.open(section.id) }
         } label: {
             HoverRow(trailingAccessory: {
-                rowControls(index: index, count: count, id: section.id)
+                ListRowControls(actions: actions)
             }, content: {
                 HStack(spacing: Theme.Spacing.sm) {
                     VStack(alignment: .leading, spacing: 1) {
@@ -88,7 +118,8 @@ struct QueriesPane: View {
                             .truncationMode(.tail)
                     }
                     Spacer(minLength: Theme.Spacing.sm)
-                    if isIncomplete(section) {
+                    // Flagged rather than blocked so the user can fill it in at their own pace.
+                    if !section.isRunnable {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(Theme.Typography.caption)
                             .foregroundStyle(Theme.Palette.pending)
@@ -101,6 +132,18 @@ struct QueriesPane: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Edit \(untitled ? "untitled query" : section.title)")
+        .listRowActions(actions)
+    }
+
+    private func rowActions(index: Int, id: SearchQuery.Section.ID) -> ListRowActions {
+        ListRowActions(
+            index: index,
+            count: store.savedQueries.count,
+            removeTitle: "Delete query",
+            moveUp: { store.moveSavedQuery(from: IndexSet(integer: index), to: index - 1) },
+            moveDown: { store.moveSavedQuery(from: IndexSet(integer: index), to: index + 2) },
+            remove: { editor.delete(id) }
+        )
     }
 
     /// The routing tag on a collapsed row: the explicit kind, or where Auto resolves to.
@@ -112,79 +155,46 @@ struct QueriesPane: View {
         }
     }
 
-    private func rowControls(index: Int, count: Int, id: String) -> some View {
-        HStack(spacing: 2) {
-            Button {
-                store.moveSavedQuery(from: IndexSet(integer: index), to: index - 1)
-            } label: {
-                Image(systemName: "chevron.up")
-            }
-            .buttonStyle(GBButtonStyle(variant: .icon))
-            .disabled(index == 0)
-            .gbTooltip("Move up")
-            .accessibilityLabel("Move up")
-
-            Button {
-                store.moveSavedQuery(from: IndexSet(integer: index), to: index + 2)
-            } label: {
-                Image(systemName: "chevron.down")
-            }
-            .buttonStyle(GBButtonStyle(variant: .icon))
-            .disabled(index >= count - 1)
-            .gbTooltip("Move down")
-            .accessibilityLabel("Move down")
-
-            Button(role: .destructive) {
-                deleteQuery(index: index, id: id)
-            } label: {
-                Image(systemName: "trash")
-            }
-            .buttonStyle(GBButtonStyle(variant: .icon))
-            .gbTooltip("Delete query")
-            .accessibilityLabel("Delete query")
-        }
-    }
-
     // MARK: Expanded editor
 
-    @ViewBuilder
-    private func queryEditor(index: Int) -> some View {
-        // Guard the index-based binding: a delete can race one render ahead of `expandedID`.
-        if index < store.savedQueries.count {
-            let section = $store.savedQueries[index]
-            let value = section.wrappedValue
-            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-                TextField("Title", text: section.title)
-                    .modifier(SettingsFieldStyle())
-                    .font(Theme.Typography.rowTitle)
-                    .focused($focusedTitleID, equals: value.id)
-                SearchField(
-                    placeholder: "is:open is:pr review-requested:@me",
-                    text: section.query,
-                    focus: $queryFieldFocused
-                )
-                if queryFieldFocused {
-                    suggestionList(query: section.query)
-                }
-                HStack(spacing: Theme.Spacing.sm) {
-                    GBSegmentedControl(segments: kindSegments, selection: kindBinding(section))
-                        .frame(width: 210)
-                    // "Auto" routes by the query text — show where it lands so the choice is legible.
-                    if value.kind == nil {
-                        Text("→ \(kindLabel(value.resolvedKind)) tab")
-                            .font(Theme.Typography.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 0)
-                }
-                if isIncomplete(value) {
-                    ValidationHint(message: "Needs a title and a search to appear in the menu.")
-                }
-                editorFooter(index: index, id: value.id)
+    private func queryEditor(_ draft: SearchQuery.Section) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            TextField("Title", text: editor.binding(\.title, of: draft))
+                .modifier(SettingsFieldStyle())
+                .font(Theme.Typography.rowTitle)
+                .focused($focusedTitleID, equals: draft.id)
+            SearchField(
+                placeholder: "is:open is:pr review-requested:@me",
+                text: editor.binding(\.query, of: draft),
+                focus: $queryFieldFocused
+            )
+            if queryFieldFocused {
+                suggestionList(query: editor.binding(\.query, of: draft))
             }
-            .padding(Theme.Spacing.sm)
-            .background(Surface.controlFill, in: RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous))
+            HStack(spacing: Theme.Spacing.sm) {
+                GBSegmentedControl(segments: kindSegments, selection: kindBinding(draft))
+                    .frame(width: 210)
+                // "Auto" routes by the query text — show where it lands so the choice is legible.
+                if draft.kind == nil {
+                    Text("→ \(kindLabel(draft.resolvedKind)) tab")
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            if !draft.isRunnable {
+                ValidationHint(message: "Needs a title and a search to appear in the menu.")
+                    .transition(Motion.reveal(reduceMotion))
+            }
+            editorFooter(id: draft.id)
         }
+        .onSubmit {
+            withAnimation(Motion.moving(reduceMotion, Motion.spring)) { editor.submit() }
+        }
+        .animation(Motion.moving(reduceMotion, Motion.spring), value: queryFieldFocused)
+        .animation(Motion.moving(reduceMotion, Motion.spring), value: draft.isRunnable)
+        .padding(Theme.Spacing.sm)
+        .background(Surface.controlFill, in: RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous))
     }
 
     /// GitHub-style qualifier autocomplete under the query field: tap a row to complete the
@@ -221,19 +231,20 @@ struct QueriesPane: View {
                 RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
                     .strokeBorder(Surface.hairline, lineWidth: 1)
             }
-            .animation(Motion.respecting(reduceMotion, Motion.fade), value: matches)
+            .animation(Motion.moving(reduceMotion, Motion.fade), value: matches)
+            .transition(Motion.reveal(reduceMotion))
         }
     }
 
-    private func editorFooter(index: Int, id: String) -> some View {
+    private func editorFooter(id: SearchQuery.Section.ID) -> some View {
         HStack(spacing: Theme.Spacing.sm) {
             Button("Done") {
-                withAnimation(Motion.respecting(reduceMotion, Motion.spring)) { expandedID = nil }
+                withAnimation(Motion.moving(reduceMotion, Motion.spring)) { editor.close() }
             }
             .buttonStyle(GBButtonStyle(variant: .secondary))
             Spacer(minLength: 0)
             Button(role: .destructive) {
-                deleteQuery(index: index, id: id)
+                editor.delete(id)
             } label: {
                 Image(systemName: "trash")
             }
@@ -241,11 +252,6 @@ struct QueriesPane: View {
             .gbTooltip("Delete query")
             .accessibilityLabel("Delete query")
         }
-    }
-
-    private func deleteQuery(index: Int, id: String) {
-        if expandedID == id { expandedID = nil }
-        store.deleteSavedQuery(at: IndexSet(integer: index))
     }
 
     // MARK: Kind plumbing
@@ -260,17 +266,18 @@ struct QueriesPane: View {
 
     /// Bridges the segmented control's `String` tag to the section's optional `Kind`
     /// (`nil` = Auto), so an on-brand segmented control drives the same routing the picker did.
-    private func kindBinding(_ section: Binding<SearchQuery.Section>) -> Binding<String> {
-        Binding(
+    private func kindBinding(_ draft: SearchQuery.Section) -> Binding<String> {
+        let kind = editor.binding(\.kind, of: draft)
+        return Binding(
             get: {
-                switch section.wrappedValue.kind {
+                switch kind.wrappedValue {
                 case .none: "auto"
                 case .prs: "prs"
                 case .issues: "issues"
                 }
             },
             set: { tag in
-                section.wrappedValue.kind = switch tag {
+                kind.wrappedValue = switch tag {
                 case "prs": .prs
                 case "issues": .issues
                 default: nil
@@ -284,13 +291,6 @@ struct QueriesPane: View {
         case .prs: "PRs"
         case .issues: "Issues"
         }
-    }
-
-    /// A saved query needs both a title and a query to be useful; whitespace-only counts
-    /// as empty. Flagged rather than blocked so the user can fill it in at their own pace.
-    private func isIncomplete(_ section: SearchQuery.Section) -> Bool {
-        section.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || section.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }
 

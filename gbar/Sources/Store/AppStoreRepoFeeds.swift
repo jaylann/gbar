@@ -7,16 +7,48 @@ import Foundation
 extension AppStore {
     // MARK: View-facing projections (account-filtered)
 
-    /// Actions runs scoped to the active account filter.
+    /// Actions runs to show: the filtered account's own, or everyone's with each run once.
     var visibleActionRuns: [AccountActionRun] {
-        guard let filter = accountFilter else { return actionRuns }
-        return actionRuns.filter { $0.account.id == filter }
+        Array(visibleRows(of: actionRuns, account: \.account, id: \.run.id).prefix(Self.actionRunsDisplayCap))
     }
 
-    /// Releases scoped to the active account filter.
+    /// Releases to show: the filtered account's own, or everyone's with each release once.
     var visibleReleases: [AccountRelease] {
-        guard let filter = accountFilter else { return releases }
-        return releases.filter { $0.account.id == filter }
+        Array(visibleRows(of: releases, account: \.account, id: \.release.id).prefix(Self.releasesDisplayCap))
+    }
+
+    /// Apply the account filter to a feed. Without one, a row that several accounts on the same host
+    /// can see is listed once, as the first account's (in account order) that has it. That happens
+    /// here and not in the stored feed, so filtering by another account still finds its own row.
+    private func visibleRows<Row>(
+        of feed: [Row],
+        account: (Row) -> Account,
+        id: (Row) -> Int
+    )
+    -> [Row] {
+        if let filter = accountFilter { return feed.filter { account($0).id == filter } }
+        guard accounts.count > 1 else { return feed }
+        var seen = Set<HostScopedID>()
+        var shown = IndexSet()
+        for owner in accounts {
+            let host = Self.webHost(of: owner)
+            for (index, row) in feed.enumerated() where account(row).id == owner.id {
+                if seen.insert(HostScopedID(host: host, id: id(row))).inserted { shown.insert(index) }
+            }
+        }
+        return shown.map { feed[$0] }
+    }
+
+    /// Run and release ids are only unique on their own host.
+    private struct HostScopedID: Hashable {
+        let host: URL
+        let id: Int
+    }
+
+    /// Two accounts are on the same host when their web hosts match, however their API URLs are
+    /// spelled.
+    private static func webHost(of account: Account) -> URL {
+        AppConfig.webBaseURL(forAPI: account.apiBaseURL)
     }
 
     /// The Actions tab badge: runs that need attention — failing or still running (filtered).
@@ -29,11 +61,22 @@ extension AppStore {
     /// Whether a watched repo's account has also starred it (case-insensitive) — lets the
     /// "Starred" chip narrow the Actions/Releases tabs the same way it narrows the others.
     func isStarred(_ item: AccountActionRun) -> Bool {
-        starredByAccount[item.account.id]?.contains(item.repo.lowercased()) ?? false
+        isStarred(repo: item.repo, by: item.account)
     }
 
     func isStarred(_ item: AccountRelease) -> Bool {
-        starredByAccount[item.account.id]?.contains(item.repo.lowercased()) ?? false
+        isStarred(repo: item.repo, by: item.account)
+    }
+
+    /// Without an account filter one row stands for every account on its host that can see it, so a
+    /// star from any of them counts.
+    private func isStarred(repo: String, by account: Account) -> Bool {
+        func hasStarred(_ account: Account) -> Bool {
+            starredByAccount[account.id]?.contains(repo.lowercased()) ?? false
+        }
+        guard accountFilter == nil else { return hasStarred(account) }
+        let host = Self.webHost(of: account)
+        return accounts.contains { hasStarred($0) && Self.webHost(of: $0) == host }
     }
 
     // MARK: Watchlist mutators
@@ -77,36 +120,49 @@ extension AppStore {
         let api: GitHubAPI
     }
 
-    /// Max total `(account, repo)` fetches per wave — a hard ceiling on the request fan-out so a
-    /// long watchlist (× several accounts) can't blow the rate limit. Each ref costs two requests
-    /// (runs + releases).
+    /// How many watched repos are followed — a ceiling on the request fan-out so a long watchlist
+    /// can't blow the rate limit. It counts repos: every account asks for each of them on its own
+    /// budget, with two requests (runs + releases). Settings marks the repos beyond it.
     static let reposScanCap = 24
-    /// How many rows each feed keeps after merging across repos — the tabs are a recency digest,
-    /// not an archive.
+    /// How many rows each tab shows — they are a recency digest, not an archive. The stored feeds
+    /// hold every account's rows and are bounded by the scan cap.
     static let actionRunsDisplayCap = 100
     static let releasesDisplayCap = 50
 
-    /// Resolve the watchlist into concrete fetch targets. Each slug is paired with **every**
-    /// signed-in account's client (a watched repo might only be visible to one of them; misses
-    /// 404 and drop out best-effort), deduped by `(accountID, slug)` and total-capped at
-    /// `reposScanCap`. Blank/malformed slugs (not exactly `owner/name`) are skipped.
-    func watchedRepoRefs(apis: [Account.ID: GitHubAPI]) -> [RepoRef] {
+    /// The watched repos that are followed: valid, each once, and as many as the cap allows.
+    /// Blank/malformed slugs (not exactly `owner/name`) are skipped.
+    var followedRepos: [String] {
         var seen = Set<String>()
-        var refs: [RepoRef] = []
-        for raw in watchlist {
-            let slug = Self.normalizedSlug(raw)
-            guard let slug else { continue }
-            for account in accounts {
-                guard let api = apis[account.id] else { continue }
-                guard seen.insert("\(account.id)\n\(slug.lowercased())").inserted else { continue }
-                refs.append(RepoRef(account: account, slug: slug, api: api))
-                if refs.count == Self.reposScanCap {
-                    Log.store.info("watchlist scan capped at \(Self.reposScanCap, privacy: .public) repos")
-                    return refs
-                }
+        let slugs = watchlist.compactMap(Self.normalizedSlug).filter { seen.insert($0.lowercased()).inserted }
+        return Array(slugs.prefix(Self.reposScanCap))
+    }
+
+    /// Why a watched repo contributes nothing to the CI and Releases tabs.
+    enum WatchRepoIssue {
+        /// It comes after the first `reposScanCap` repos.
+        case overCap
+        /// GitHub doesn't know it, or hides it from every connected account.
+        case notFound
+    }
+
+    /// What's wrong with a watchlist entry, if anything. A repo counts as not found only while
+    /// nobody is left who might still see it: every account was asked and none is expired.
+    /// (Malformed entries are the pane's to flag; they never become a request.)
+    func watchRepoIssue(_ entry: String) -> WatchRepoIssue? {
+        guard let slug = Self.normalizedSlug(entry)?.lowercased() else { return nil }
+        guard followedRepos.contains(where: { $0.lowercased() == slug }) else { return .overCap }
+        return !sessionExpired && missingWatchRepos.contains(slug) ? .notFound : nil
+    }
+
+    /// Resolve the watchlist into concrete fetch targets: each followed repo paired with **every**
+    /// signed-in account's client, since a watched repo might only be visible to one of them (misses
+    /// 404 and drop out best-effort).
+    func watchedRepoRefs(apis: [Account.ID: GitHubAPI]) -> [RepoRef] {
+        followedRepos.flatMap { slug in
+            accounts.compactMap { account in
+                apis[account.id].map { RepoRef(account: account, slug: slug, api: $0) }
             }
         }
-        return refs
     }
 
     /// Trim a watchlist entry and validate it as an `owner/name` slug, returning nil for blank or
@@ -136,11 +192,13 @@ extension AppStore {
         let ref: RepoRef
         let runs: [AccountActionRun]?
         let releases: [AccountRelease]?
+        /// Neither endpoint knows the repo (404), as opposed to a repo without runs or releases.
+        let isNotFound: Bool
     }
 
     /// Best-effort Actions + Releases hydration across the watched repos. Supersedes any prior
     /// wave, then fetches each repo's recent runs and releases with capped concurrency, folding
-    /// the results into `actionRuns`/`releases` (sorted newest-first, display-capped). Stale runs
+    /// the results into `actionRuns`/`releases` (sorted newest-first). Stale runs
     /// (a superseded `generation`) drop their writes. `apis` leaves out the accounts that can't be
     /// asked right now; they keep their rows.
     func hydrateRepoFeeds(apis: [Account.ID: GitHubAPI]) {
@@ -202,17 +260,22 @@ extension AppStore {
         let keptRuns = actionRuns.filter { isUnanswered($0.account, repo: $0.repo, failed: failedRuns) }
         actionRuns = (loads.flatMap { $0.runs ?? [] } + keptRuns)
             .sorted { $0.run.updatedAt > $1.run.updatedAt }
-            .prefix(Self.actionRunsDisplayCap)
-            .map(\.self)
         let failedReleases = Set(
             loads.filter { $0.releases == nil }.map { Self.feedKey($0.ref.account, repo: $0.ref.slug) }
         )
         let keptReleases = releases.filter { isUnanswered($0.account, repo: $0.repo, failed: failedReleases) }
         releases = (loads.flatMap { $0.releases ?? [] } + keptReleases)
             .sorted { $0.release.sortDate > $1.release.sortDate }
-            .prefix(Self.releasesDisplayCap)
-            .map(\.self)
+        missingWatchRepos = missingRepos(in: loads, apis: apis)
         hasLoadedRepoFeeds = true
+    }
+
+    /// The repos every account got a 404 for. None while an account is left out of the wave (it is
+    /// expired or unreachable), since that may be the one that can see them.
+    private func missingRepos(in loads: [RepoFeedLoad], apis: [Account.ID: GitHubAPI]) -> Set<String> {
+        guard accounts.allSatisfy({ apis[$0.id] != nil }) else { return [] }
+        let found = Set(loads.filter { !$0.isNotFound }.map { $0.ref.slug.lowercased() })
+        return Set(loads.map { $0.ref.slug.lowercased() }).subtracting(found)
     }
 
     private static func feedKey(_ account: Account, repo: String) -> String {
@@ -222,27 +285,34 @@ extension AppStore {
     /// Fetch one repo's runs and releases concurrently, tagging each with its account + slug.
     /// Best-effort: never throws, a failed endpoint is a nil feed.
     private nonisolated static func fetchRepoFeed(_ ref: RepoRef) async -> RepoFeedLoad {
-        async let runs = answer { try await ref.api.workflowRuns(repo: ref.slug) }
-        async let releases = answer { try await ref.api.releases(repo: ref.slug) }
-        return await RepoFeedLoad(
+        async let runsAnswer = answer { try await ref.api.workflowRuns(repo: ref.slug) }
+        async let releasesAnswer = answer { try await ref.api.releases(repo: ref.slug) }
+        let (runs, releases) = await (runsAnswer, releasesAnswer)
+        return RepoFeedLoad(
             ref: ref,
-            runs: runs?.map { AccountActionRun(account: ref.account, repo: ref.slug, run: $0) },
+            runs: runs.rows?.map { AccountActionRun(account: ref.account, repo: ref.slug, run: $0) },
             // Drafts have no publish date and read as noise in a "what shipped" digest — drop them.
-            releases: releases?
+            releases: releases.rows?
                 .filter { !$0.draft }
-                .map { AccountRelease(account: ref.account, repo: ref.slug, release: $0) }
+                .map { AccountRelease(account: ref.account, repo: ref.slug, release: $0) },
+            isNotFound: runs.isNotFound && releases.isNotFound
         )
     }
 
     /// The rows a feed request returned, or nil when it failed. A refusal (404, 403) is an answer:
     /// every account asks for every watched repo, and one that can't see it just has no rows.
-    private nonisolated static func answer<Row: Sendable>(_ request: () async throws -> [Row]) async -> [Row]? {
+    private nonisolated static func answer<Row: Sendable>(
+        _ request: () async throws -> [Row]
+    ) async
+    -> (rows: [Row]?, isNotFound: Bool) {
         do {
-            return try await request()
-        } catch GitHubClient.ClientError.http(403), GitHubClient.ClientError.http(404) {
-            return []
+            return try await (request(), false)
+        } catch GitHubClient.ClientError.http(404) {
+            return ([], true)
+        } catch GitHubClient.ClientError.http(403) {
+            return ([], false)
         } catch {
-            return nil
+            return (nil, false)
         }
     }
 }

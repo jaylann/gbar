@@ -110,44 +110,61 @@ final class AvatarImageCache {
     /// evicted past the cap.
     private static let capacity = 256
 
+    /// How long a failed URL is left alone. Long enough not to repeat a doomed fetch for every row,
+    /// short enough that avatars missed while offline come back the next time the menu opens.
+    static let retryInterval: TimeInterval = 5 * 60
+
+    /// The clock and the network, replaceable in tests.
+    private let now: () -> Date
+    private let fetch: @Sendable (URL) async -> Data?
+
+    init(
+        now: @escaping () -> Date = Date.init,
+        fetch: @escaping @Sendable (URL) async -> Data? = AvatarImageCache.fetchData
+    ) {
+        self.now = now
+        self.fetch = fetch
+    }
+
     private var images: [URL: NSImage] = [:]
     private var order: [URL] = []
     /// In-flight fetches, keyed by URL and coalesced. The task yields only `Sendable` `Data` — the
     /// `NSImage` decode happens back here on the main actor, so a non-`Sendable` `NSImage` never
     /// crosses an actor boundary (which Swift 6 strict concurrency rejects).
     private var inFlight: [URL: Task<Data?, Never>] = [:]
-    /// URLs whose last load failed — a negative cache so scrolling past a broken avatar doesn't
-    /// re-issue the doomed fetch on every row mount. Bounded like `images`.
-    private var failedURLs: Set<URL> = []
+    /// When each URL last failed to load — a negative cache so scrolling past a broken avatar doesn't
+    /// re-issue the doomed fetch on every row mount. Holds for `retryInterval`; bounded like `images`.
+    private var failures: [URL: Date] = [:]
 
     /// A synchronous cache hit, if the image is already decoded and resident.
     func cached(_ url: URL) -> NSImage? {
         images[url]
     }
 
-    /// Whether this URL's last load failed (used to show the monogram fallback without retrying).
+    /// Whether this URL failed to load a moment ago (used to show the monogram fallback without
+    /// retrying).
     func hasFailed(_ url: URL) -> Bool {
-        failedURLs.contains(url)
+        failures[url].map { now().timeIntervalSince($0) < Self.retryInterval } ?? false
     }
 
     /// Return the decoded image, fetching and caching it on a miss. Coalesces concurrent callers
-    /// for the same URL onto a single download+decode; a previously failed URL returns `nil` fast.
+    /// for the same URL onto a single download+decode; a recently failed URL returns `nil` fast.
     func image(for url: URL) async -> NSImage? {
         if let hit = images[url] { return hit }
-        if failedURLs.contains(url) { return nil }
+        if hasFailed(url) { return nil }
         // Coalesce concurrent callers onto one download; the task returns Sendable Data only.
         let task: Task<Data?, Never>
         if let existing = inFlight[url] {
             task = existing
         } else {
-            task = Task { await Self.fetchData(url) }
+            task = Task { [fetch] in await fetch(url) }
             inFlight[url] = task
         }
         let data = await task.value
         // A coalesced caller may have already decoded + cached (or negatively cached) this URL
         // while we were suspended — reuse that rather than decoding a second time.
         if let hit = images[url] { return hit }
-        if failedURLs.contains(url) { return nil }
+        if hasFailed(url) { return nil }
         // Decode on the main actor so the non-Sendable NSImage never crosses an actor boundary.
         let image = data.flatMap { NSImage(data: $0) }
         finish(image, for: url)
@@ -159,11 +176,13 @@ final class AvatarImageCache {
     private func finish(_ image: NSImage?, for url: URL) {
         inFlight[url] = nil
         guard let image else {
-            failedURLs.insert(url)
-            if failedURLs.count > Self.capacity { _ = failedURLs.popFirst() }
+            failures[url] = now()
+            if failures.count > Self.capacity, let oldest = failures.min(by: { $0.value < $1.value }) {
+                failures[oldest.key] = nil
+            }
             return
         }
-        failedURLs.remove(url)
+        failures[url] = nil
         if images[url] == nil { order.append(url) }
         images[url] = image
         if order.count > Self.capacity {
@@ -174,7 +193,7 @@ final class AvatarImageCache {
 
     /// Fetch the raw bytes off the main actor. Returns only `Sendable` `Data` so the `NSImage`
     /// decode happens back on the main actor; a non-2xx response or transport error yields `nil`.
-    private static func fetchData(_ url: URL) async -> Data? {
+    nonisolated static func fetchData(_ url: URL) async -> Data? {
         guard let (data, response) = try? await URLSession.shared.data(from: url) else { return nil }
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) { return nil }
         return data

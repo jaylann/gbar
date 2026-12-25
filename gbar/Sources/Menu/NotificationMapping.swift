@@ -26,6 +26,7 @@ extension NotificationRow.Model {
         case "mention": .mention
         case "assign": .assigned
         case "state_change": .stateChange
+        case "ci_activity": .ciActivity
         case "comment": .commented
         default: .commented
         }
@@ -42,14 +43,28 @@ extension NotificationRow.Model {
 }
 
 extension GitHubNotification {
-    /// Best-effort browser URL for the thread. `subject.url` is an API URL
-    /// (`{apiBase}/repos/{owner}/{name}/pulls/{n}`); we swap in the web host derived from
-    /// `apiBaseURL` (via `AppConfig.webBaseURL`, so Enterprise hosts work — its API path
-    /// prefix like `/api/v3` is dropped), then keep only the `/repos/`-onward segments the
-    /// web UI uses with `pulls`→`pull`. Note: comment threads and some subject types have no
-    /// clean web mapping, so this can be `nil` or point at the parent resource — a full
-    /// mapping would need the API `latest_comment_url`, deferred.
+    /// Browser URL for the thread, on the web host derived from `apiBaseURL` (via
+    /// `AppConfig.webBaseURL`, so Enterprise hosts work). It leads to the subject itself where
+    /// GitHub names one with a page of its own, otherwise to the page that lists it, and at worst
+    /// to the repo, so a click always goes somewhere. Menu rows and desktop banners share it.
     func htmlURL(apiBaseURL: URL) -> URL? {
+        let path = switch subject.type {
+        // The API's `/releases/<id>` is a 404 on the web, where releases go by tag.
+        case "Release": repository.fullName + "/releases"
+        case "CheckSuite": repository.fullName + "/actions"
+        case "Discussion": subjectPath ?? repository.fullName + "/discussions"
+        default: subjectPath ?? repository.fullName
+        }
+        var components = URLComponents(url: AppConfig.webBaseURL(forAPI: apiBaseURL), resolvingAgainstBaseURL: false)
+        components?.path = "/" + path
+        return components?.url
+    }
+
+    /// The web path of `subject.url`, nil if there is none or it isn't about a repo.
+    /// `subject.url` is an API URL (`{apiBase}/repos/{owner}/{name}/pulls/{n}`): keep only the
+    /// `/repos/`-onward segments, which the web UI shares except for `pulls`→`pull`. Note: a
+    /// comment's own anchor would need the API `latest_comment_url`, deferred.
+    private var subjectPath: String? {
         guard let raw = subject.url,
               let apiURL = URL(string: raw),
               let reposRange = apiURL.path.range(of: "/repos/")
@@ -64,8 +79,6 @@ extension GitHubNotification {
         if segments.count > 2, segments[2] == "pulls" {
             segments[2] = "pull"
         }
-        var components = URLComponents(url: AppConfig.webBaseURL(forAPI: apiBaseURL), resolvingAgainstBaseURL: false)
-        components?.path = "/" + segments.joined(separator: "/")
-        return components?.url
+        return segments.joined(separator: "/")
     }
 }

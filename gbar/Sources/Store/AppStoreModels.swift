@@ -6,6 +6,9 @@ import Foundation
 struct AccountItem: Identifiable {
     let account: Account
     let issue: SearchIssue
+    /// The row outlived a poll that had no answer about it: its query failed, or GitHub gave up on
+    /// the search halfway. It may be closed by now, so it stays visible but triggers no banner.
+    var isCarriedOver = false
 
     /// Composite of account id + issue id — a bare `issue.id` (an `Int`) can collide across
     /// hosts, so scope it by account for a stable SwiftUI identity.
@@ -110,6 +113,29 @@ struct PRState {
     /// just its check-runs against the same sha without re-fetching the detail. `nil` when the
     /// detail fetch failed (no head to record).
     let head: PullRequestDetail.Head?
+    /// The changed lines. `nil` when this hydration didn't fetch the detail; what was known stays.
+    var diff: PRDiffStat?
+}
+
+/// How many lines a PR adds and removes (see `AppStore.diffStat(for:)`).
+struct PRDiffStat {
+    let additions: Int
+    let deletions: Int
+}
+
+/// One account's slice of one saved query, the unit in which search results arrive.
+struct SectionKey: Hashable {
+    let accountID: Account.ID
+    let queryID: SearchQuery.Section.ID
+}
+
+/// What a section slice held at its last answer, so the next one can be compared with it.
+struct SectionBaseline {
+    /// The search text the items answer. An edited query keeps its id, but asks something new, and
+    /// nothing it already matches is news.
+    let query: String
+    /// `NotificationDiff.sectionItemKey` of each item.
+    let itemKeys: Set<String>
 }
 
 /// The result of loading one account's sections + inbox, gathered off the main actor and
@@ -118,7 +144,7 @@ struct AccountLoad {
     let account: Account
     /// Section results keyed by `SearchQuery.Section.id`. A missing key means that query failed
     /// for this account, or wasn't asked any more — the merge then keeps the rows it had.
-    var sections: [String: [SearchIssue]] = [:]
+    var sections: [SearchQuery.Section.ID: SearchResponse] = [:]
     var notifications: [GitHubNotification] = []
     /// Whether the `/notifications` fetch succeeded this poll. The notification diff advances
     /// (and seeds) the inbox baseline only for accounts that loaded, so a transient inbox

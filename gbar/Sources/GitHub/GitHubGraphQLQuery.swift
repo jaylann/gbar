@@ -30,15 +30,17 @@ enum GitHubGraphQL {
     /// triple returns, so the mapping can reconstruct `PullRequestDetail`/`PullRequestReview`/
     /// `CheckRun`. `mergeStateStatus` is GraphQL's analogue of REST `mergeable_state`; an older GHE
     /// server that doesn't expose it fails the whole query → the caller falls back to REST.
+    /// `pageInfo` says whether a list has more than the 100 GraphQL gives out at once; reviews are
+    /// read from the end, so there the rest is on the *previous* page.
     private static let prFragment = """
     fragment PRF on PullRequest {
       number state isDraft mergeable mergeStateStatus headRefOid headRefName
-      title url databaseId createdAt updatedAt
+      title url databaseId createdAt updatedAt additions deletions
       author { login }
-      reviews(last: 100) { nodes { author { login } state submittedAt } }
+      reviews(last: 100) { pageInfo { hasPreviousPage } nodes { author { login } state submittedAt } }
       commits(last: 1) { nodes { commit { statusCheckRollup {
         state
-        contexts(first: 100) { nodes {
+        contexts(first: 100) { pageInfo { hasNextPage } nodes {
           __typename
           ... on CheckRun { databaseId name status conclusion startedAt completedAt }
         } }

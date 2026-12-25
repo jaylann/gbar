@@ -115,24 +115,46 @@ extension GitHubGraphQL {
         let databaseId: Int?
         let createdAt: Date?
         let updatedAt: Date?
+        let additions: Int?
+        let deletions: Int?
         let author: Author?
         let reviews: ReviewConnection?
         let commits: CommitConnection?
     }
 
+    // GitHub nulls a node this token may not read, and that must not fail the whole batch. Hence the
+    // optional elements.
+
     struct Author: Decodable { let login: String }
-    struct ReviewConnection: Decodable { let nodes: [ReviewNode]? }
+    struct PageInfo: Decodable {
+        let hasNextPage: Bool?
+        let hasPreviousPage: Bool?
+    }
+
+    struct ReviewConnection: Decodable {
+        let pageInfo: PageInfo?
+        let nodes: [ReviewNode?]?
+    }
+
     struct ReviewNode: Decodable {
         let author: Author?
         let state: String
         let submittedAt: Date?
     }
 
-    struct CommitConnection: Decodable { let nodes: [CommitNode]? }
+    struct CommitConnection: Decodable { let nodes: [CommitNode?]? }
     struct CommitNode: Decodable { let commit: Commit }
     struct Commit: Decodable { let statusCheckRollup: Rollup? }
     struct Rollup: Decodable { let contexts: ContextConnection? }
-    struct ContextConnection: Decodable { let nodes: [ContextNode]? }
+    struct ContextConnection: Decodable {
+        let pageInfo: PageInfo?
+        let nodes: [ContextNode?]?
+
+        /// Whether a check is missing from `nodes`: on the next page, or in a node we may not read.
+        var isTruncated: Bool {
+            pageInfo?.hasNextPage == true || nodes?.contains { $0 == nil } == true
+        }
+    }
 
     /// One `statusCheckRollup` context. The rollup is a union of `CheckRun` (Actions/apps) and
     /// legacy `StatusContext` (commit-status API) nodes; we deliberately consume **only**
@@ -194,9 +216,11 @@ extension GitHubGraphQL.PRNode {
             user: author.map { GitHubUser(login: $0.login, avatarURL: nil) },
             createdAt: createdAt ?? updatedAt ?? .distantPast,
             updatedAt: updatedAt,
-            head: PullRequestDetail.Head(sha: headRefOid, ref: headRefName)
+            head: PullRequestDetail.Head(sha: headRefOid, ref: headRefName),
+            additions: additions,
+            deletions: deletions
         )
-        let reviewModels: [PullRequestReview] = (reviews?.nodes ?? []).map { node in
+        let reviewModels: [PullRequestReview] = (reviews?.nodes ?? []).compactMap(\.self).map { node in
             PullRequestReview(
                 user: node.author.map { GitHubUser(login: $0.login, avatarURL: nil) },
                 state: node.state,
@@ -205,14 +229,19 @@ extension GitHubGraphQL.PRNode {
         }
         // Consume only CheckRun contexts, filtering out legacy StatusContext nodes, so the CI
         // rollup matches the REST check-runs endpoint exactly (see `ContextNode`).
-        let contexts = (commits?.nodes?.first?.commit.statusCheckRollup?.contexts?.nodes ?? [])
+        let contexts = commits?.nodes?.compactMap(\.self).first?.commit.statusCheckRollup?.contexts
+        let checkRuns = (contexts?.nodes ?? [])
+            .compactMap(\.self)
             .filter { $0.typename == "CheckRun" }
-        let checkRuns = contexts.enumerated().map { index, node in node.checkRun(index: index) }
+            .enumerated()
+            .map { index, node in node.checkRun(index: index) }
         return PullRequestBundle(
             detail: detail,
             reviews: reviewModels,
             checkRuns: checkRuns,
-            mergeInfo: repo.mergeInfo
+            mergeInfo: repo.mergeInfo,
+            checksTruncated: contexts?.isTruncated ?? false,
+            reviewsTruncated: reviews?.pageInfo?.hasPreviousPage ?? false
         )
     }
 

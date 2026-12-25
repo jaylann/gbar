@@ -59,3 +59,12 @@ extension [CheckRun] {
         return .success
     }
 }
+
+extension CheckRunList {
+    /// The rollup of a list that may be cut short. A failure or a running check in the part we have
+    /// is one either way, but a pass needs the whole list: without it the answer is `.neutral`.
+    var ciRollup: CIStatus? {
+        let status = runs.ciRollup
+        return isTruncated && status == .success ? .neutral : status
+    }
+}

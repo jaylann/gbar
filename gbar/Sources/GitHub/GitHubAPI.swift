@@ -30,9 +30,13 @@ struct PRRef: Hashable {
 /// permissions (→ an optimistic gate, matching a missing `repoMergeInfo` cache entry).
 struct PullRequestBundle {
     let detail: PullRequestDetail
-    let reviews: [PullRequestReview]
-    let checkRuns: [CheckRun]
+    var reviews: [PullRequestReview]
+    var checkRuns: [CheckRun]
     let mergeInfo: RepoMergeInfo?
+    /// The query reads one page of each list. Whether there was more, which `GitHubClient` then
+    /// fetches over REST; still true in its answer only if that didn't get to the end either.
+    var checksTruncated = false
+    var reviewsTruncated = false
 }
 
 /// The GitHub data surface gbar needs. A protocol so the store can be tested against a
@@ -41,8 +45,9 @@ protocol GitHubAPI: Sendable {
     /// Fetch the authenticated user (`GET /user`) — resolves a token to its account, used to
     /// label and validate accounts on add.
     func currentUser() async throws -> GitHubUser
-    /// Run a `/search/issues` query and return the matching PRs/issues.
-    func searchIssues(_ query: String) async throws -> [SearchIssue]
+    /// Run a `/search/issues` query and return the matching PRs/issues, together with what GitHub
+    /// said about how complete that answer is.
+    func searchIssues(_ query: String) async throws -> SearchResponse
     /// Fetch the full detail for a single pull request (`owner/name` slug + number).
     func pullRequest(repo: String, number: Int) async throws -> PullRequestDetail
     /// Fetch the reviews submitted on a pull request (`owner/name` slug + number).
@@ -68,8 +73,9 @@ protocol GitHubAPI: Sendable {
     func markAllNotificationsRead(lastReadAt: Date) async throws
     /// Fetch the signed-in user's unread notifications. Paginated internally, up to a page cap.
     func notifications() async throws -> [GitHubNotification]
-    /// Fetch the check runs for a commit (`owner/name` slug + git ref/SHA).
-    func checkRuns(repo: String, ref: String) async throws -> [CheckRun]
+    /// Fetch the check runs for a commit (`owner/name` slug + git ref/SHA). Paginated internally, up
+    /// to a page cap; the list says whether it reached the end.
+    func checkRuns(repo: String, ref: String) async throws -> CheckRunList
     /// Fetch the `owner/name` slugs of every repository the viewer has starred. Paginated
     /// internally; the result is a cross-tab "starred" signal, not a browsable list.
     func starredRepos() async throws -> [String]
@@ -94,6 +100,10 @@ struct GitHubClient: GitHubAPI {
         /// query, a revoked scope, or a GHE version missing a requested field). The batch caller
         /// catches this and falls back to the per-PR REST hydration.
         case graphQL(String)
+
+        var isRateLimit: Bool {
+            if case .rateLimited = self { true } else { false }
+        }
     }
 
     let baseURL: URL
@@ -132,7 +142,10 @@ struct GitHubClient: GitHubAPI {
         return try Self.decoder.decode(GitHubUser.self, from: data)
     }
 
-    func searchIssues(_ query: String) async throws -> [SearchIssue] {
+    /// One page is all a section shows, so it is also as far as a search goes.
+    static let searchPageSize = 50
+
+    func searchIssues(_ query: String) async throws -> SearchResponse {
         let request = try makeRequest(
             path: "search/issues",
             queryItems: [
@@ -143,11 +156,13 @@ struct GitHubClient: GitHubAPI {
                 // and re-fire "new item" notifications. Newest-updated first also reads best.
                 URLQueryItem(name: "sort", value: "updated"),
                 URLQueryItem(name: "order", value: "desc"),
-                URLQueryItem(name: "per_page", value: "50"),
+                URLQueryItem(name: "per_page", value: String(Self.searchPageSize)),
             ]
         )
-        let data = try await execute(request)
-        return try Self.decoder.decode(SearchResponse.self, from: data).items
+        let (data, response) = try await executeWithResponse(request)
+        var answer = try Self.decoder.decode(SearchResponse.self, from: data)
+        answer.hidesOrganizations = Self.hidesOrganizations(response)
+        return answer
     }
 
     func pullRequest(repo: String, number: Int) async throws -> PullRequestDetail {
@@ -217,7 +232,7 @@ struct GitHubClient: GitHubAPI {
                 for: chunk,
                 rateLimitReset: Self.rateLimitReset(from: response)
             )
-            result.merge(bundles) { _, new in new }
+            try await result.merge(completingLists(of: bundles)) { _, new in new }
         }
         return result
     }
@@ -286,10 +301,31 @@ struct GitHubClient: GitHubAPI {
         return threads
     }
 
-    func checkRuns(repo: String, ref: String) async throws -> [CheckRun] {
-        let request = try makeRequest(path: "repos/\(repo)/commits/\(ref)/check-runs")
-        let data = try await execute(request)
-        return try Self.decoder.decode(CheckRunsResponse.self, from: data).checkRuns
+    /// Max pages of a commit's check runs to walk. Big monorepos run a few hundred.
+    static let checkRunsPageCap = 10
+    static let checkRunsPerPage = 100
+
+    func checkRuns(repo: String, ref: String) async throws -> CheckRunList {
+        var runs: [CheckRun] = []
+        // As with the inbox, a run that starts between two requests can push another onto the next
+        // page, where it comes back twice.
+        var seen = Set<Int>()
+        for page in 1...Self.checkRunsPageCap {
+            let request = try makeRequest(
+                path: "repos/\(repo)/commits/\(ref)/check-runs",
+                queryItems: [
+                    URLQueryItem(name: "per_page", value: String(Self.checkRunsPerPage)),
+                    URLQueryItem(name: "page", value: String(page)),
+                ]
+            )
+            let (data, response) = try await executeWithResponse(request)
+            let batch = try Self.decoder.decode(CheckRunsResponse.self, from: data).checkRuns
+            runs.append(contentsOf: batch.filter { seen.insert($0.id).inserted })
+            guard Self.hasNextPage(response) else { return CheckRunList(runs: runs) }
+        }
+        let cap = Self.checkRunsPageCap * Self.checkRunsPerPage
+        Log.network.info("check runs of \(repo, privacy: .public) truncated at \(cap, privacy: .public)")
+        return CheckRunList(runs: runs, isTruncated: true)
     }
 
     /// Max pages of starred repos to walk. `starredPerPage` (100) × this cap bounds how many
@@ -345,8 +381,17 @@ struct GitHubClient: GitHubAPI {
         return link.contains("rel=\"next\"")
     }
 
-    // MARK: - Request plumbing
+    /// Whether a successful answer left out organizations the token isn't authorized for:
+    /// `X-GitHub-SSO: partial-results; organizations=21955855,20582480`. (On a 403 the same header
+    /// says `required`, but that is an error like any other.)
+    private static func hidesOrganizations(_ response: HTTPURLResponse) -> Bool {
+        response.value(forHTTPHeaderField: "X-GitHub-SSO")?.lowercased().hasPrefix("partial-results") ?? false
+    }
+}
 
+// MARK: - Request plumbing
+
+extension GitHubClient {
     /// A JSON decoder configured the way every GitHub response expects.
     private static let decoder: JSONDecoder = {
         let decoder = JSONDecoder()

@@ -90,6 +90,91 @@ final class AppStoreBackOffTests: XCTestCase {
         XCTAssertEqual(store.prChecks[PRCheckKey(accountID: "octocat", prID: 100)]?.status, .success)
     }
 
+    /// Hosts without GraphQL load CI with three requests per PR, so running on into a limit there
+    /// is the most expensive way to do it.
+    func testLimitOnTheRESTPathStopsTheAccount() async throws {
+        let until = Date().addingTimeInterval(300)
+        var fake = FakeGitHubAPI()
+        fake.defaultResult = SearchIssue.stubs(count: 40)
+        fake.pullRequestError = GitHubClient.ClientError.rateLimited(until: until)
+        let store = try makeStore(api: fake)
+        store.useGraphQLBatch = false
+
+        await store.refresh()
+        await store.awaitChecksHydration()
+
+        XCTAssertLessThanOrEqual(
+            fake.recorder.pullRequestCount,
+            2 * AppStore.checksConcurrency,
+            "only what was already under way"
+        )
+        XCTAssertEqual(store.rateLimitedUntil, until)
+        XCTAssertEqual(store.lastErrorMessage, AuthErrorCopy.rateLimitMessage(until: until))
+    }
+
+    func testLimitOnTheRepositoryLookupStopsTheAccount() async throws {
+        let until = Date().addingTimeInterval(300)
+        var fake = FakeGitHubAPI()
+        fake.defaultResult = SearchIssue.stubs(count: 3)
+        fake.repositoryError = GitHubClient.ClientError.rateLimited(until: until)
+        let store = try makeStore(api: fake)
+        store.useGraphQLBatch = false
+
+        await store.refresh()
+        await store.awaitChecksHydration()
+
+        XCTAssertEqual(fake.recorder.pullRequestCount, 0)
+        XCTAssertEqual(store.rateLimitedUntil, until)
+    }
+
+    func testLimitOnTheRESTPathKeepsTheLastKnownState() async throws {
+        let key = PRCheckKey(accountID: "octocat", prID: 100)
+        var fine = FakeGitHubAPI()
+        fine.defaultResult = [.stub(id: 100, number: 7)]
+        fine.checkRunsResult = [.stub(id: 1)]
+        let store = try makeStore(api: fine)
+        store.useGraphQLBatch = false
+        await store.refresh()
+        await store.awaitChecksHydration()
+        XCTAssertEqual(store.prChecks[key]?.status, .success)
+
+        var limited = fine
+        limited.checkRunsError = GitHubClient.ClientError.rateLimited(until: Date().addingTimeInterval(300))
+        store.makeAPI = { [limited] _, _ in limited }
+        await store.refresh()
+        await store.awaitChecksHydration()
+
+        XCTAssertEqual(store.prChecks[key]?.status, .success)
+        XCTAssertTrue(store.isRateLimited)
+    }
+
+    /// The limit belongs to one token. The other account's CI still loads.
+    func testLimitOnTheRESTPathLeavesOtherAccountsAlone() async throws {
+        let until = Date().addingTimeInterval(300)
+        var limited = FakeGitHubAPI()
+        limited.defaultResult = SearchIssue.stubs(count: 20)
+        limited.pullRequestError = GitHubClient.ClientError.rateLimited(until: until)
+        var fine = FakeGitHubAPI()
+        fine.defaultResult = SearchIssue.stubs(count: 20)
+        fine.checkRunsResult = [.stub(id: 1)]
+        let url = try XCTUnwrap(URL(string: "https://api.github.com"))
+        let accounts = ["alice", "bob"].map {
+            Account(login: $0, avatarURL: nil, kind: .oauth, apiBaseURL: url)
+        }
+        let store = AppStore(apiBaseURL: url, accounts: accounts, makeAPI: { [limited, fine] _, token in
+            token == "alice" ? limited : fine
+        })
+        store.tokenForAccount = { $0.login }
+        store.useGraphQLBatch = false
+
+        await store.refresh()
+        await store.awaitChecksHydration()
+
+        XCTAssertEqual(store.prChecks.count, 20)
+        XCTAssertTrue(store.prChecks.keys.allSatisfy { $0.accountID == "bob" })
+        XCTAssertEqual(store.rateLimitedUntil, until)
+    }
+
     func testAutomaticRefreshWaitsForTheLimit() async throws {
         let fake = FakeGitHubAPI()
         let store = try makeStore(api: fake)

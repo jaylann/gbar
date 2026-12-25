@@ -10,6 +10,7 @@ struct NotificationRow: View {
             case mention
             case assigned
             case stateChange
+            case ciActivity
             case commented
 
             var label: String {
@@ -18,6 +19,7 @@ struct NotificationRow: View {
                 case .mention: "Mentioned you"
                 case .assigned: "Assigned to you"
                 case .stateChange: "State changed"
+                case .ciActivity: "CI activity"
                 case .commented: "New comment"
                 }
             }

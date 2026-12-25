@@ -29,6 +29,10 @@ final class AppStore {
     /// not an error — the Inbox tab explains it (see `inaccessibleInboxAccounts`).
     var inboxInaccessibleAccounts: Set<Account.ID> = []
 
+    /// Accounts whose search results leave out organizations that want the token authorized for
+    /// single sign-on. Like a refused inbox this is no error; views read `ssoNotice`.
+    var ssoLimitedAccounts: Set<Account.ID> = []
+
     /// When each account's last successful inbox fetch *started*. "Mark all read" sends it along so
     /// GitHub leaves threads alone that arrived after what the user is looking at.
     @ObservationIgnored
@@ -53,6 +57,8 @@ final class AppStore {
     /// hydrated → the row stays optimistic (buttons show). Written only by the hydration wave
     /// and the reset sites here; views read only.
     var prGates: [PRCheckKey: PRGate] = [:]
+    /// Changed lines per PR, keyed and hydrated like `prChecks`. Views read `diffStat(for:)`.
+    var prDiffStats: [PRCheckKey: PRDiffStat] = [:]
     /// Monotonic clock for `prGates` writes. Both writers — the hydration wave's fresh full-fetch
     /// (`publishChecks`) and the merge-readiness poll's single-key write (`refreshPRState`) — take
     /// a tick when they *issue* their detail fetch, so a batch republish can resolve each key by
@@ -82,13 +88,17 @@ final class AppStore {
     /// membership), keyed by account. A cross-tab signal: rows on a starred repo get a marker,
     /// and the "Starred" filter narrows every tab to them. Loaded best-effort alongside sections.
     var starredByAccount: [Account.ID: Set<String>] = [:]
-    /// Recent Actions workflow runs across the watched repos (see `watchlist`), merged and sorted
-    /// newest-first. Written only by the repo-feeds hydration wave (`AppStoreRepoFeeds.swift`) and
-    /// the reset sites here, so it's internal (not `private(set)`); views read only.
+    /// Recent Actions workflow runs across the watched repos (see `watchlist`), sorted newest-first.
+    /// Every account's own rows, so a run several accounts can see is in here several times; views
+    /// read `visibleActionRuns`. Written only by the repo-feeds hydration wave
+    /// (`AppStoreRepoFeeds.swift`) and the reset sites here, so it's internal (not `private(set)`).
     var actionRuns: [AccountActionRun] = []
-    /// Recent releases across the watched repos, merged and sorted newest-first. Written only by
-    /// the same wave as `actionRuns`; views read only.
+    /// Recent releases across the watched repos, kept like `actionRuns` and written by the same
+    /// wave; views read `visibleReleases`.
     var releases: [AccountRelease] = []
+    /// Watched repos (lowercased slugs) that no account could find in the last wave. Views read
+    /// `watchRepoIssue(_:)`.
+    var missingWatchRepos: Set<String> = []
     /// Bumped on every repo-feeds wave (and on account add/remove/sign-out) so a slow in-flight
     /// wave can detect it's stale and drop its writes — mirrors `checksGeneration`.
     var repoFeedsGeneration = 0
@@ -318,25 +328,20 @@ final class AppStore {
 
     static let badgeSourcesKey = "gbar.badgeSources"
 
-    /// Notification baselines, keyed by a composite of the owning account so ids never collide
-    /// across hosts. See `AppStoreNotifications.swift` for the diff + seeding logic.
+    /// Notification baselines, kept per account so ids never collide across hosts. See
+    /// `AppStoreNotifications.swift` for the diff + seeding logic.
     ///
-    /// - `seenSectionItemKeys`: `"<account.id>\n<query.id>\n<issue.id>"` for every successfully
-    ///   loaded section item. Query-scoped so a single failed section can be preserved
-    ///   independently of its siblings.
-    /// - `seededSectionKeys`: `"<account.id>\n<query.id>"` pairs whose first (silent) load has
-    ///   happened, so their next new item notifies rather than re-seeding.
-    /// - `lastUnreadInboxKeys`: `"<account.id>\n<notification.id>"` for the previous poll's unread
-    ///   threads; `seededInboxAccounts`: account ids whose inbox has been seeded.
-    /// - `lastCheckStatus`: last observed terminal CI status per `(account, PR)`.
+    /// - `sectionBaselines`: what each saved query last answered, and to which search text. Per
+    ///   query so a single failed section can be preserved independently of its siblings. No entry
+    ///   (or another text) means the next answer is the first, which seeds silently.
+    /// - `inboxThresholds`: the newest thread activity seen in each inbox. No entry means not seeded.
+    /// - `checkBaselines`: last observed CI status per `(account, PR)`, and for which commit.
     /// - `lastSectionPollDate`: when the last *successful* section poll ran. Gates the section
     ///   recency filter — after a gap longer than the recency window (sleep/outage/polling off)
     ///   the filter is skipped so a genuinely-new item isn't dropped just for predating the gap.
-    var seenSectionItemKeys: Set<String> = []
-    var seededSectionKeys: Set<String> = []
-    var lastUnreadInboxKeys: Set<String> = []
-    var seededInboxAccounts: Set<Account.ID> = []
-    var lastCheckStatus: [PRCheckKey: CIStatus] = [:]
+    var sectionBaselines: [SectionKey: SectionBaseline] = [:]
+    var inboxThresholds: [Account.ID: Date] = [:]
+    var checkBaselines: [PRCheckKey: NotificationDiff.CheckBaseline] = [:]
     var lastSectionPollDate: Date?
 
     /// User-editable menu sections. Seeded from `SearchQuery.defaults` on first launch;
@@ -392,16 +397,8 @@ final class AppStore {
         }
         // Key absent → first launch, seed defaults. Key present (even if `[]`) → the user
         // may have intentionally cleared the list, so respect it and don't resurrect defaults.
-        if let data = defaults.data(forKey: Self.savedQueriesKey) {
-            do {
-                savedQueries = try JSONDecoder().decode([SearchQuery.Section].self, from: data)
-            } catch {
-                Log.store.error("saved queries decode failed: \(error.localizedDescription, privacy: .public)")
-                savedQueries = SearchQuery.defaults
-            }
-        } else {
-            savedQueries = SearchQuery.defaults
-        }
+        savedQueries = defaults.data(forKey: Self.savedQueriesKey)
+            .map(Self.decodeSavedQueries) ?? SearchQuery.defaults
         // Watchlist starts empty — the Actions/Releases tabs prompt the user to add repos.
         if let data = defaults.data(forKey: Self.watchlistKey) {
             do {
@@ -570,6 +567,7 @@ extension AppStore {
         sections = mergeSections(loadsByAccount, queries: queries)
         notifications = mergeNotifications(loadsByAccount)
         mergeInboxAccess(loadsByAccount)
+        mergeSSOLimits(loadsByAccount, queries: queries)
         mergeStarred(loadsByAccount)
         applyErrorState(from: loadsByAccount)
 
@@ -715,6 +713,7 @@ extension AppStore {
         prChecks = prChecks.filter { $0.key.accountID != id }
         prGates = prGates.filter { $0.key.accountID != id }
         prGateSeq = prGateSeq.filter { $0.key.accountID != id }
+        prDiffStats = prDiffStats.filter { $0.key.accountID != id }
         repoMergeInfo = repoMergeInfo.filter { !$0.key.hasPrefix("\(id)\n") }
         starredByAccount[id] = nil
         actionRuns.removeAll { $0.account.id == id }
@@ -766,10 +765,12 @@ extension AppStore {
         prGates = [:]
         prGateSeq = [:]
         prHydrationMark = [:]
+        prDiffStats = [:]
         repoMergeInfo = [:]
         starredByAccount = [:]
         actionRuns = []
         releases = []
+        missingWatchRepos = []
         hasLoadedRepoFeeds = false
         hasLoaded = false
         expiredAccountIDs = []

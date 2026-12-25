@@ -19,8 +19,8 @@ extension AppStore {
     /// account filter; ignores the transient reason/search filters (the UI hides this action
     /// while either is active). Covers everything up to the last inbox fetch, older threads beyond
     /// the page cap included; what arrived since then was never shown and stays unread. Pessimistic:
-    /// drop an account's notifications only after its PUT succeeds. Baselines self-heal on the next
-    /// poll, so no explicit baseline reset needed.
+    /// drop an account's notifications only after its PUT succeeds. The banner threshold goes by
+    /// time, not by thread, so it needs no reset and a reply still gets its banner.
     func markAllRead() async {
         let scoped = accountFilter == nil ? accounts : accounts.filter { $0.id == accountFilter }
         var failed = false
@@ -65,45 +65,52 @@ extension AppStore {
     /// then advance the per-`(account, query)` baseline. Only successfully-loaded `(account, query)`
     /// slices are touched; failed ones keep their previous baseline entries so recovery is quiet.
     func notifyNewSectionItems(loads: [Account.ID: AccountLoad], queries: [SearchQuery.Section]) {
-        let previousItemKeys = seenSectionItemKeys.reduce(into: Set<String>()) { acc, entry in
-            acc.insert(Self.dropQueryComponent(entry))
-        }
-        var newBaseline = seenSectionItemKeys
-        var newSeeded = seededSectionKeys
+        let runnable = queries.filter(\.isRunnable)
+        let runnableIDs = Set(runnable.map(\.id))
+        // A query that no longer runs is forgotten, so it starts over if it ever comes back.
+        var baselines = sectionBaselines.filter { runnableIDs.contains($0.key.queryID) }
+        // New only if unseen across *every* section last poll, deduped within this poll.
+        var knownKeys = sectionBaselines.values.reduce(into: Set<String>()) { $0.formUnion($1.itemKeys) }
         var candidates: [AccountItem] = []
-        var candidateKeys = Set<String>()
         var didLoadAnySection = false
 
         for account in accounts {
             guard let load = loads[account.id] else { continue }
-            for query in queries where query.isRunnable {
+            for query in runnable {
                 // A missing key means the query failed for this account — leave its baseline slice
                 // intact and don't seed it, so it can't drop out and re-fire on recovery.
-                guard let issues = load.sections[query.id] else { continue }
+                guard let answer = load.sections[query.id] else { continue }
                 didLoadAnySection = true
-                let sectionKey = "\(account.id)\n\(query.id)"
-                let wasSeeded = seededSectionKeys.contains(sectionKey)
+                let slice = SectionKey(accountID: account.id, queryID: query.id)
+                let previous = sectionBaselines[slice].flatMap { $0.query == query.query ? $0 : nil }
+                baselines[slice] = Self.nextBaseline(for: query, account: account, answer: answer, after: previous)
 
-                // Replace this slice's baseline contribution with the fresh items.
-                newBaseline = newBaseline.filter { !$0.hasPrefix(sectionKey + "\n") }
-                for issue in issues {
-                    newBaseline.insert("\(sectionKey)\n\(issue.id)")
-                }
-                newSeeded.insert(sectionKey)
-
-                guard wasSeeded else { continue } // first load seeds silently
-                for issue in issues {
+                guard previous != nil else { continue } // the first answer to a question seeds silently
+                for issue in answer.items {
                     let itemKey = NotificationDiff.sectionItemKey(account: account, issue: issue)
-                    // New only if unseen across *every* section last poll, deduped within this poll.
-                    guard !previousItemKeys.contains(itemKey), candidateKeys.insert(itemKey).inserted else { continue }
+                    guard knownKeys.insert(itemKey).inserted else { continue }
                     candidates.append(AccountItem(account: account, issue: issue))
                 }
             }
         }
 
-        seenSectionItemKeys = newBaseline
-        seededSectionKeys = newSeeded
+        sectionBaselines = baselines
         postSectionBanners(candidates, didLoadAnySection: didLoadAnySection)
+    }
+
+    /// What to compare a section slice's next answer with. An incomplete answer says nothing about
+    /// the items it leaves out, so those stay known instead of coming back as new. It can't be the
+    /// first one either (nil: not seeded yet), or everything it missed would be.
+    private static func nextBaseline(
+        for query: SearchQuery.Section,
+        account: Account,
+        answer: SearchResponse,
+        after previous: SectionBaseline?
+    )
+    -> SectionBaseline? {
+        let keys = Set(answer.items.map { NotificationDiff.sectionItemKey(account: account, issue: $0) })
+        guard answer.isIncomplete else { return SectionBaseline(query: query.query, itemKeys: keys) }
+        return previous.map { SectionBaseline(query: query.query, itemKeys: keys.union($0.itemKeys)) }
     }
 
     /// Emit a banner for each genuinely-new section item, applying the recency gate, and advance
@@ -136,34 +143,24 @@ extension AppStore {
 
     // MARK: - Inbox
 
-    /// Diff freshly-loaded inbox threads against the baseline and post a banner per newly-unread
-    /// thread, then advance the per-account unread baseline. Only accounts whose inbox fetch
-    /// succeeded are touched — a failed inbox keeps its baseline so recovery stays quiet.
+    /// Post a banner per inbox thread that had activity since the last look, then move the account's
+    /// threshold up to the newest activity seen. It only ever moves forward, and only for accounts
+    /// whose inbox fetch succeeded, so neither a failed poll nor an emptied inbox makes old threads
+    /// look new.
     func notifyNewInboxItems(loads: [Account.ID: AccountLoad]) {
-        let previousUnread = lastUnreadInboxKeys
-        var newBaseline = lastUnreadInboxKeys
-        var newSeeded = seededInboxAccounts
         var candidates: [AccountNotification] = []
 
         for account in accounts {
             guard let load = loads[account.id], load.notificationsSucceeded else { continue }
-            let wasSeeded = seededInboxAccounts.contains(account.id)
+            // `.distantPast` for an inbox that starts out empty: whatever comes first is new.
+            let newest = load.notifications.map(\.updatedAt).max() ?? .distantPast
+            let threshold = inboxThresholds[account.id]
+            inboxThresholds[account.id] = max(newest, threshold ?? .distantPast)
 
-            // Replace this account's unread contribution with the fresh set.
-            newBaseline = newBaseline.filter { !$0.hasPrefix(account.id + "\n") }
-            newBaseline.formUnion(NotificationDiff.unreadKeys(account: account, notifications: load.notifications))
-            newSeeded.insert(account.id)
-
-            guard wasSeeded else { continue } // first load seeds silently
-            let tagged = load.notifications.map { AccountNotification(account: account, notification: $0) }
-            candidates.append(contentsOf: NotificationDiff.newNotifications(
-                previousUnreadKeys: previousUnread,
-                current: tagged
-            ))
+            guard let threshold else { continue } // first load seeds silently
+            candidates += NotificationDiff.newNotifications(after: threshold, in: load.notifications)
+                .map { AccountNotification(account: account, notification: $0) }
         }
-
-        lastUnreadInboxKeys = newBaseline
-        seededInboxAccounts = newSeeded
 
         guard notificationsEnabled, notifyInbox else { return }
         for item in candidates {
@@ -180,17 +177,17 @@ extension AppStore {
     /// Post a banner when a PR's CI reaches a new terminal pass/fail state, then advance the
     /// per-`(account, PR)` baseline. The `previous == nil` guard in `checkStatusChanged` keeps the
     /// first observation quiet, so this needs no separate seeding gate.
-    func notifyCheckStatusChange(key: PRCheckKey, pr: SearchIssue, newStatus: CIStatus) {
-        let previous = lastCheckStatus[key]
-        if notificationsEnabled, notifyChecks, NotificationDiff.checkStatusChanged(previous: previous, new: newStatus) {
-            let passed = newStatus == .success
+    func notifyCheckStatusChange(key: PRCheckKey, pr: SearchIssue, new: NotificationDiff.CheckBaseline) {
+        let previous = checkBaselines[key]
+        if notificationsEnabled, notifyChecks, NotificationDiff.checkStatusChanged(previous: previous, new: new) {
+            let passed = new.status == .success
             notifier?.post(
                 title: passed ? "CI passed" : "CI failed",
                 body: "\(pr.repositorySlug) #\(pr.number): \(pr.title)",
                 url: URL(string: pr.htmlURL)
             )
         }
-        lastCheckStatus[key] = newStatus
+        checkBaselines[key] = NotificationDiff.nextBaseline(previous: previous, new: new)
     }
 
     // MARK: - Authorization
@@ -218,35 +215,25 @@ extension AppStore {
     // MARK: - Baseline lifecycle
 
     /// Wipe every notification baseline — used on sign-out so the next sign-in re-seeds silently.
+    /// What each token turned out not to see goes with it.
     func resetNotificationBaselines() {
         inboxFetchedAt = [:]
         inboxInaccessibleAccounts = []
-        seenSectionItemKeys = []
-        seededSectionKeys = []
-        lastUnreadInboxKeys = []
-        seededInboxAccounts = []
-        lastCheckStatus = [:]
+        ssoLimitedAccounts = []
+        sectionBaselines = [:]
+        inboxThresholds = [:]
+        checkBaselines = [:]
         lastSectionPollDate = nil
     }
 
     /// Drop one account's baseline entries — used when removing a single account so re-adding it
-    /// re-seeds silently and the sets don't leak.
+    /// re-seeds silently and nothing of it is left behind.
     func pruneNotificationBaselines(accountID: Account.ID) {
-        let prefix = accountID + "\n"
         inboxFetchedAt[accountID] = nil
         inboxInaccessibleAccounts.remove(accountID)
-        seenSectionItemKeys = seenSectionItemKeys.filter { !$0.hasPrefix(prefix) }
-        seededSectionKeys = seededSectionKeys.filter { !$0.hasPrefix(prefix) }
-        lastUnreadInboxKeys = lastUnreadInboxKeys.filter { !$0.hasPrefix(prefix) }
-        seededInboxAccounts.remove(accountID)
-        lastCheckStatus = lastCheckStatus.filter { $0.key.accountID != accountID }
-    }
-
-    /// Reduce a `"<account>\n<query>\n<issue>"` baseline entry to `"<account>\n<issue>"` — the
-    /// cross-section identity used to decide whether an item is new anywhere.
-    private static func dropQueryComponent(_ entry: String) -> String {
-        let parts = entry.split(separator: "\n", omittingEmptySubsequences: false)
-        guard parts.count == 3 else { return entry }
-        return "\(parts[0])\n\(parts[2])"
+        ssoLimitedAccounts.remove(accountID)
+        sectionBaselines = sectionBaselines.filter { $0.key.accountID != accountID }
+        inboxThresholds[accountID] = nil
+        checkBaselines = checkBaselines.filter { $0.key.accountID != accountID }
     }
 }

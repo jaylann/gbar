@@ -150,6 +150,8 @@ struct FakeGitHubAPI: GitHubAPI {
     var errorsByQuery: [String: Error] = [:]
     /// Result returned when a query has no explicit stub.
     var defaultResult: [SearchIssue] = []
+    /// Whether every search answer says that it leaves out single sign-on organizations.
+    var hidesOrganizations = false
     /// Result returned from `notifications()`.
     var notificationsResult: [GitHubNotification] = []
     /// When set, every call throws this error instead of returning results.
@@ -173,6 +175,10 @@ struct FakeGitHubAPI: GitHubAPI {
     /// When set, `checkRuns` throws this — simulates a transient CI-fetch failure while the PR
     /// still loads into its section (so its CI baseline must be preserved, not wiped).
     var checkRunsError: Error?
+    /// When set, `pullRequest` / `repository` throw this — the per-PR REST path fails while the
+    /// lists still load.
+    var pullRequestError: Error?
+    var repositoryError: Error?
     /// When set, `pullRequestBatch` throws this — simulates the GraphQL path being unavailable
     /// (a GHE server missing a field, a transport error) so the store's REST fallback is testable.
     var batchError: Error?
@@ -203,26 +209,28 @@ struct FakeGitHubAPI: GitHubAPI {
         return currentUserResult
     }
 
-    func searchIssues(_ query: String) async throws -> [SearchIssue] {
+    func searchIssues(_ query: String) async throws -> SearchResponse {
         recorder.recordSearch()
         if let error = errorsByQuery[query] ?? error {
             throw error
         }
-        return resultsByQuery[query] ?? defaultResult
+        return .stub(resultsByQuery[query] ?? defaultResult, hidesOrganizations: hidesOrganizations)
     }
 
     /// Returns the injected PR detail and check runs; CI hydration tests rely on these
-    /// succeeding, so neither endpoint throws unless a global `error` is set elsewhere.
+    /// succeeding, so neither endpoint throws unless its own error is set.
     func pullRequest(repo _: String, number _: Int) async throws -> PullRequestDetail {
-        recorder.nextPullRequest() ?? pullRequestResult
+        let queued = recorder.nextPullRequest()
+        if let pullRequestError { throw pullRequestError }
+        return queued ?? pullRequestResult
     }
 
-    func checkRuns(repo _: String, ref _: String) async throws -> [CheckRun] {
+    func checkRuns(repo _: String, ref _: String) async throws -> CheckRunList {
         recorder.recordCheckRuns()
         if let checkRunsError {
             throw checkRunsError
         }
-        return checkRunsResult
+        return CheckRunList(runs: checkRunsResult)
     }
 
     func reviews(repo _: String, number _: Int) async throws -> [PullRequestReview] {
@@ -253,7 +261,7 @@ struct FakeGitHubAPI: GitHubAPI {
     }
 
     func repository(repo _: String) async throws -> RepositoryInfo {
-        if let error { throw error }
+        if let error = repositoryError ?? error { throw error }
         return repositoryResult
     }
 
@@ -349,8 +357,8 @@ actor GatedGitHubAPI: GitHubAPI {
         releaseGate = nil
     }
 
-    func searchIssues(_: String) async throws -> [SearchIssue] {
-        searchResult
+    func searchIssues(_: String) async throws -> SearchResponse {
+        .stub(searchResult)
     }
 
     func pullRequest(repo _: String, number _: Int) async throws -> PullRequestDetail {
@@ -377,9 +385,9 @@ actor GatedGitHubAPI: GitHubAPI {
         }
     }
 
-    func checkRuns(repo _: String, ref _: String) async throws -> [CheckRun] {
+    func checkRuns(repo _: String, ref _: String) async throws -> CheckRunList {
         await enterGateAndWait()
-        return checkRunsResult
+        return CheckRunList(runs: checkRunsResult)
     }
 
     /// GraphQL batch path — blocks in the same gate as `checkRuns` so the sign-out-during-hydration
@@ -432,6 +440,18 @@ actor GatedGitHubAPI: GitHubAPI {
 
     func releases(repo _: String) async throws -> [Release] {
         []
+    }
+}
+
+extension SearchResponse {
+    /// A complete answer holding `items`.
+    static func stub(_ items: [SearchIssue], hidesOrganizations: Bool = false) -> SearchResponse {
+        SearchResponse(
+            totalCount: items.count,
+            items: items,
+            incompleteResults: false,
+            hidesOrganizations: hidesOrganizations
+        )
     }
 }
 
@@ -491,7 +511,8 @@ extension GitHubNotification {
         type: String = "PullRequest",
         repo: String = "octo/repo",
         title: String = "Stub notification",
-        subjectURL: String? = "https://api.github.com/repos/octo/repo/pulls/1"
+        subjectURL: String? = "https://api.github.com/repos/octo/repo/pulls/1",
+        updatedAt: String = "2026-01-01T00:00:00Z"
     )
     -> GitHubNotification {
         let urlLine = subjectURL.map { "\"url\": \"\($0)\"" } ?? "\"url\": null"
@@ -500,7 +521,7 @@ extension GitHubNotification {
           "id": "\(id)",
           "unread": \(unread),
           "reason": "\(reason)",
-          "updated_at": "2026-01-01T00:00:00Z",
+          "updated_at": "\(updatedAt)",
           "subject": {
             "title": "\(title)",
             "type": "\(type)",
@@ -532,11 +553,15 @@ extension PullRequestDetail {
         headRef: String = "feature/stub",
         state: String = "open",
         mergeableState: String = "clean",
-        draft: Bool = false
+        draft: Bool = false,
+        additions: Int? = nil,
+        deletions: Int? = nil
     )
     -> PullRequestDetail {
         let json = """
         {
+          "additions": \(additions.map(String.init) ?? "null"),
+          "deletions": \(deletions.map(String.init) ?? "null"),
           "id": \(number),
           "number": \(number),
           "title": "Stub PR",

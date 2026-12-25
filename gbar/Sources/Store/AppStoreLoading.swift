@@ -120,8 +120,10 @@ extension AppStore {
     }
 
     /// Hydrate one PR: fetch its detail (once), then best-effort its check runs and reviews,
-    /// and derive the action gate. Never throws — a failed detail fetch yields an empty
-    /// `PRState` so the row stays optimistic (buttons show as they did before hydration).
+    /// and derive the action gate. Throws on a rate limit only: then half an answer would be worse
+    /// than what's already known, and the caller has to stop asking. Any other failed detail fetch
+    /// yields an empty `PRState` so the row stays optimistic (buttons show as they did before
+    /// hydration).
     /// `mergeInfo` is the viewer's repo merge signals (push access + allowed strategies), or
     /// nil when not yet hydrated. Set `includeChecks: false` for a gate-only refresh (e.g. after
     /// an approval, where CI can't have changed) to skip the extra check-runs request.
@@ -131,15 +133,18 @@ extension AppStore {
         mergeInfo: RepoMergeInfo?,
         using api: GitHubAPI,
         includeChecks: Bool = true
-    ) async
+    ) async throws
     -> PRState {
         let repo = item.repositorySlug
-        guard let detail = try? await api.pullRequest(repo: repo, number: item.number) else {
+        let detail = try await GitHubClient.unlessLimited {
+            try await api.pullRequest(repo: repo, number: item.number)
+        }
+        guard let detail else {
             Log.network.debug("pr detail skip #\(item.number, privacy: .public)")
             return PRState(checks: nil, gate: nil, head: nil)
         }
         let checks = includeChecks
-            ? await fetchChecks(
+            ? try await fetchChecks(
                 repo: repo,
                 ref: detail.head.sha,
                 branch: detail.head.ref,
@@ -154,55 +159,57 @@ extension AppStore {
         let reviews: [PullRequestReview] = if isOwnPR {
             []
         } else {
-            await (try? api.reviews(repo: repo, number: item.number)) ?? []
+            try await GitHubClient.unlessLimited {
+                try await api.reviews(repo: repo, number: item.number)
+            } ?? []
         }
         let gate = deriveGate(detail: detail, reviews: reviews, login: login, mergeInfo: mergeInfo)
-        return PRState(checks: checks, gate: gate, head: detail.head)
+        return PRState(checks: checks, gate: gate, head: detail.head, diff: detail.diffStat)
     }
 
     /// Re-fetch just a PR's check-runs against a known head sha, reusing an already-derived gate.
     /// Used when a poll finds the PR unchanged (`updated_at` didn't advance) so the detail+reviews
     /// refetch is skipped — but CI can still flip on the same commit (a re-run), so the check-runs
-    /// are always re-read to keep the pass/fail banner honest. Never throws; a failed checks fetch
-    /// yields a `nil` checks (dot cleared, baseline preserved), matching `fetchPRState`.
+    /// are always re-read to keep the pass/fail banner honest. Throws on a rate limit only; any other
+    /// failed checks fetch yields a `nil` checks (dot cleared, baseline preserved), matching
+    /// `fetchPRState`.
     nonisolated static func fetchChecksState(
         repo: String,
         number: Int,
         head: PullRequestDetail.Head,
         cachedGate: PRGate,
         using api: GitHubAPI
-    ) async
+    ) async throws
     -> PRState {
-        let checks = await fetchChecks(repo: repo, ref: head.sha, branch: head.ref, number: number, using: api)
+        let checks = try await fetchChecks(repo: repo, ref: head.sha, branch: head.ref, number: number, using: api)
         return PRState(checks: checks, gate: cachedGate, head: head)
     }
 
     /// Map a PR's check runs (at `ref`) to a `PRChecks`, or nil if it has no checks or the fetch
-    /// fails. `branch` labels the check rows; `number` is only for the skip log line.
+    /// fails for any reason but a rate limit. `branch` labels the check rows; `number` is only for
+    /// the skip log line.
     private nonisolated static func fetchChecks(
         repo: String,
         ref: String,
         branch: String,
         number: Int,
         using api: GitHubAPI
-    ) async
+    ) async throws
     -> PRChecks? {
-        do {
-            let runs = try await api.checkRuns(repo: repo, ref: ref)
-            return checksModel(from: runs, repo: repo, branch: branch)
-        } catch {
-            Log.network
-                .debug("ci skip #\(number, privacy: .public): \(error.localizedDescription, privacy: .public)")
+        let list = try await GitHubClient.unlessLimited { try await api.checkRuns(repo: repo, ref: ref) }
+        guard let list else {
+            Log.network.debug("ci skip #\(number, privacy: .public)")
             return nil
         }
+        return checksModel(from: list, repo: repo, branch: branch)
     }
 
     /// Roll a set of already-fetched check runs into a `PRChecks`, or nil when the PR has none.
     /// Pure — shared by the REST `fetchChecks` and the GraphQL batch path (`state(from:)`), so both
     /// derive the CI status and rows identically.
-    nonisolated static func checksModel(from runs: [CheckRun], repo: String, branch: String) -> PRChecks? {
-        guard let status = runs.ciRollup else { return nil }
-        let models = runs.map { $0.checkRowModel(repo: repo, branch: branch) }
+    nonisolated static func checksModel(from list: CheckRunList, repo: String, branch: String) -> PRChecks? {
+        guard let status = list.ciRollup else { return nil }
+        let models = list.runs.map { $0.checkRowModel(repo: repo, branch: branch) }
         return PRChecks(status: status, checks: models)
     }
 
@@ -212,11 +219,12 @@ extension AppStore {
     /// viewer's own PR reviews are ignored (Approve is hidden in the row anyway), matching
     /// `fetchPRState`, so `alreadyApproved` never reads a self-approval.
     nonisolated static func state(from bundle: PullRequestBundle, login: String, repo: String) -> PRState {
-        let checks = checksModel(from: bundle.checkRuns, repo: repo, branch: bundle.detail.head.ref)
+        let checkRuns = CheckRunList(runs: bundle.checkRuns, isTruncated: bundle.checksTruncated)
+        let checks = checksModel(from: checkRuns, repo: repo, branch: bundle.detail.head.ref)
         let isOwnPR = bundle.detail.user?.login.lowercased() == login.lowercased()
         let reviews = isOwnPR ? [] : bundle.reviews
         let gate = deriveGate(detail: bundle.detail, reviews: reviews, login: login, mergeInfo: bundle.mergeInfo)
-        return PRState(checks: checks, gate: gate, head: bundle.detail.head)
+        return PRState(checks: checks, gate: gate, head: bundle.detail.head, diff: bundle.detail.diffStat)
     }
 
     /// Derive the action gate from PR detail + reviews. Pure so it's unit-testable.
@@ -258,5 +266,13 @@ extension AppStore {
             mergeable: mergeable,
             allowedMergeMethods: mergeInfo?.allowedMethods ?? MergeMethod.allCases
         )
+    }
+}
+
+extension PullRequestDetail {
+    /// The changed lines, nil when GitHub left either number out.
+    var diffStat: PRDiffStat? {
+        guard let additions, let deletions else { return nil }
+        return PRDiffStat(additions: additions, deletions: deletions)
     }
 }
