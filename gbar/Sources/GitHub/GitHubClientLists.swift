@@ -32,9 +32,10 @@ extension GitHubClient {
             }
         }
         if bundle.reviewsTruncated {
-            let reviews = try await Self.unlessLimited { try await reviews(repo: ref.repo, number: ref.number) }
-            if let reviews {
-                completed.reviews = reviews
+            // Not named `reviews`: Xcode 16.4 can't tell the constant from the method it calls.
+            let list = try await Self.unlessLimited { try await reviews(repo: ref.repo, number: ref.number) }
+            if let list {
+                completed.reviews = list
                 completed.reviewsTruncated = false
             }
         }
