@@ -41,7 +41,7 @@ struct GbarApp: App {
 private struct SettingsOpener: View {
     /// Never seen, but it has to be a normal window size. At 1×1 the window is smaller than its own
     /// title bar, SwiftUI and AppKit keep correcting each other's size, and on macOS 26 AppKit ends
-    /// that loop with an exception right after launch.
+    /// that loop with an exception on the first launch after an install.
     static let size = CGSize(width: 200, height: 100)
 
     @Environment(\.openWindow) private var openWindow
