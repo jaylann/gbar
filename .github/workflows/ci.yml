@@ -102,6 +102,14 @@ jobs:
         run: just dmg
       - name: Launch smoke test
         run: ./scripts/smoke-test.sh dist/gbar-*.dmg
+      # Temporary: does the released app crash on this image as well? Remove once that's settled.
+      - name: Smoke-test the released v0.6.0 for comparison
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.6.0 --pattern gbar-0.6.0.dmg --dir "$RUNNER_TEMP"
+          ./scripts/smoke-test.sh "$RUNNER_TEMP/gbar-0.6.0.dmg"
 
   test:
     runs-on: macos-15

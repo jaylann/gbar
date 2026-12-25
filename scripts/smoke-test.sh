@@ -78,7 +78,9 @@ if [[ ! -x "$binary" ]]; then
 fi
 
 log="$(mktemp -t gbar-smoke)"
-"$binary" > "$log" 2>&1 &
+# With this set, what the app and AppKit log also reaches stderr. An uncaught AppKit exception says
+# what went wrong only there.
+OS_ACTIVITY_DT_MODE=YES "$binary" > "$log" 2>&1 &
 pid=$!
 
 for i in $(seq 1 "$grace_seconds"); do
@@ -87,7 +89,7 @@ for i in $(seq 1 "$grace_seconds"); do
         wait "$pid" || status=$?
         echo "::error::gbar exited after ${i}s with status ${status:-0}" >&2
         echo "--- app output ---" >&2
-        cat "$log" >&2
+        tail -n 80 "$log" | cut -c1-1000 >&2
         print_crash_report
         exit 1
     fi
