@@ -6,7 +6,12 @@ extension AppStore {
     /// The client for something the user does to one account's data. Without a token there is no
     /// session: nil, and the account is flagged for a reconnect just as on a 401, instead of the
     /// action quietly doing nothing.
+    ///
+    /// Also nil once the account is gone or its login belongs to another host. A view can hold on to
+    /// one of its rows for a moment longer, and tokens are stored by login: this one would go to the
+    /// wrong host.
     func actionAPI(for account: Account) -> GitHubAPI? {
+        guard accounts.contains(where: account.isSameIdentity) else { return nil }
         guard let token = tokenForAccount(account) else {
             markSessionExpired(accountID: account.id)
             return nil

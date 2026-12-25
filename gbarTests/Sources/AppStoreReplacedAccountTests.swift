@@ -47,6 +47,29 @@ final class AppStoreReplacedAccountTests: XCTestCase {
         )
     }
 
+    /// A view can hold on to a row for a moment longer, an open approval comment for example. Acting
+    /// on it must not send the new account's token to the old host.
+    func testAnActionOnAnOldRowSendsNothing() async throws {
+        let (store, _) = try await loadedStore(host: github)
+        let row = try XCTUnwrap(store.prSections.first?.items.first)
+        let thread = try XCTUnwrap(store.visibleNotifications.first)
+        store.makeAPI = { _, _ in FakeGitHubAPI() }
+        try await add(enterprise, to: store)
+        await store.awaitChecksHydration()
+
+        store.makeAPI = { url, _ in
+            XCTFail("a client for \(url)")
+            return FakeGitHubAPI()
+        }
+        let approved = await store.approve(row)
+        let merged = await store.merge(row, method: .squash)
+        await store.markRead(thread)
+
+        XCTAssertFalse(approved)
+        XCTAssertFalse(merged)
+        XCTAssertFalse(store.sessionExpired, "nothing is wrong with the new account")
+    }
+
     /// Looks while the new account's first load is still under way, which can take a while.
     func testOldHostsDataIsGoneAtOnce() async throws {
         let (store, _) = try await loadedStore(host: github)
