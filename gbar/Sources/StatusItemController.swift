@@ -150,6 +150,10 @@ final class StatusItemController: NSObject, NSApplicationDelegate {
         popover.contentViewController?.view.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         installEventMonitors()
+        // From here rather than a `.task` in the view: the popover keeps its view alive between
+        // openings, so that ran for the first one only. Refreshing is single-flight, so this joins a
+        // poll that is mid-fetch instead of overlapping it (see AppStore.refresh, #10).
+        Task { await store.refreshForOpenedMenu() }
     }
 
     private func closePopover() {

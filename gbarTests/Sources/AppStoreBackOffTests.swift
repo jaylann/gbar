@@ -191,6 +191,34 @@ final class AppStoreBackOffTests: XCTestCase {
         XCTAssertEqual(fake.recorder.searchCount, 2 * SearchQuery.defaults.count)
     }
 
+    func testOpeningTheMenuRefreshesUnlessTheListsAreFresh() async throws {
+        let fake = FakeGitHubAPI()
+        let store = try makeStore(api: fake)
+        let onePoll = SearchQuery.defaults.count
+        await store.refreshForOpenedMenu()
+        XCTAssertEqual(fake.recorder.searchCount, onePoll)
+
+        await store.refreshForOpenedMenu() // closed and opened again right away
+        XCTAssertEqual(fake.recorder.searchCount, onePoll)
+
+        await store.refreshForOpenedMenu(now: Date().addingTimeInterval(AppStore.menuFreshness + 1))
+        XCTAssertEqual(fake.recorder.searchCount, 2 * onePoll)
+
+        store.rateLimitedUntil = Date().addingTimeInterval(300)
+        await store.refreshForOpenedMenu(now: Date().addingTimeInterval(120))
+        XCTAssertEqual(fake.recorder.searchCount, 2 * onePoll, "GitHub asked us to hold off")
+    }
+
+    func testOpeningTheMenuTriesAgainAfterAFailedLoad() async throws {
+        var fake = FakeGitHubAPI()
+        fake.error = GitHubClient.ClientError.http(502)
+        let store = try makeStore(api: fake)
+        await store.refreshForOpenedMenu()
+        let failedPoll = fake.recorder.searchCount
+        await store.refreshForOpenedMenu()
+        XCTAssertEqual(fake.recorder.searchCount, 2 * failedPoll)
+    }
+
     /// The wave runs into the limit after `refresh()` has returned and the loop has gone to sleep
     /// for a minute. Waking up it has to notice, instead of polling into the limit.
     func testPollLoopHonoursALimitFoundWhileItSlept() async throws {

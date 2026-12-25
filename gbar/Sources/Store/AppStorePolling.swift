@@ -67,12 +67,25 @@ extension AppStore {
         if lastErrorMessage == nil { lastErrorMessage = AuthErrorCopy.rateLimitMessage(until: end) }
     }
 
-    /// Refresh on the app's own initiative: the menu opened, the Mac woke up, the network came
-    /// back. Does nothing while GitHub is limiting us, since another round only prolongs that. The
+    /// Refresh on the app's own initiative: the menu opened (see `refreshForOpenedMenu`), the Mac
+    /// woke up, the network came back. Does nothing while GitHub is limiting us, since another round only prolongs
+    /// that. The
     /// refresh button calls `refresh()` and always goes through.
     func refreshUnlessLimited(force: Bool = false) async {
         guard !isRateLimited else { return }
         await refresh(force: force)
+    }
+
+    /// How old the lists may be for an opening menu to show them as they are. A refresh costs one
+    /// search per saved query, out of 30 a minute, and a menu gets opened and closed a lot.
+    static let menuFreshness: TimeInterval = 15
+
+    /// Refresh because the menu opened, unless the lists were loaded only just now. A load that
+    /// failed doesn't count, so opening the menu again tries again.
+    func refreshForOpenedMenu(now: Date = Date()) async {
+        guard isSignedIn else { return }
+        if let last = lastSectionPollDate, now.timeIntervalSince(last) < Self.menuFreshness { return }
+        await refreshUnlessLimited()
     }
 
     // MARK: Wake and network recovery

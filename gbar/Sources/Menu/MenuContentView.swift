@@ -79,10 +79,6 @@ struct MenuContentView: View {
                     searchText = ""
                 }
             }
-            // Refreshing is single-flight, so opening the menu while the background poll loop is
-            // mid-fetch coalesces onto that run instead of overlapping it (see AppStore.refresh, #10).
-            // While GitHub is limiting us it doesn't refresh at all; the button still does.
-            .task { if store.isSignedIn { await store.refreshUnlessLimited() } }
     }
 
     private var panel: some View {
