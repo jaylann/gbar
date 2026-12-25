@@ -5,31 +5,42 @@ import Foundation
 /// because `sections` and `notifications` have setters scoped to it.
 extension AppStore {
     /// Merge each query's per-account results into one section, preserving section order
-    /// (savedQueries) and account order (accounts). A section is included only if at least one
-    /// account returned it, mirroring the single-account behaviour of skipping a failed query.
+    /// (savedQueries) and account order (accounts). An account whose query failed keeps the rows it
+    /// had: a dropped connection says nothing about its PRs, and blanking them would also zero the
+    /// badge and forget what CI looked like. A section appears once any account has answered for it.
     func mergeSections(
         _ loads: [Account.ID: AccountLoad],
         queries: [SearchQuery.Section]
     )
     -> [LoadedSection] {
-        var merged: [LoadedSection] = []
-        for query in queries where query.isRunnable {
-            let anyReturned = accounts.contains { loads[$0.id]?.sections[query.id] != nil }
-            guard anyReturned else { continue }
-            var items: [AccountItem] = []
-            for account in accounts {
-                let issues = loads[account.id]?.sections[query.id] ?? []
-                items.append(contentsOf: issues.map { AccountItem(account: account, issue: $0) })
-            }
-            merged.append(LoadedSection(id: query.id, title: query.title, items: items, kind: query.resolvedKind))
+        queries.filter(\.isRunnable).compactMap { query in
+            // Matching the text too: an edited query keeps its id, but not its answers.
+            let previous = sections.first { $0.id == query.id && $0.query == query.query }
+            let hasAnswer = accounts.contains { loads[$0.id]?.sections[query.id] != nil }
+            guard hasAnswer || previous != nil else { return nil }
+            return LoadedSection(
+                id: query.id,
+                title: query.title,
+                query: query.query,
+                items: accounts.flatMap { account -> [AccountItem] in
+                    if let issues = loads[account.id]?.sections[query.id] {
+                        return issues.map { AccountItem(account: account, issue: $0) }
+                    }
+                    return previous?.items.filter { $0.account.isSameIdentity(as: account) } ?? []
+                },
+                kind: query.resolvedKind
+            )
         }
-        return merged
     }
 
+    /// Merge the inboxes in account order. A failed fetch keeps the account's threads, like
+    /// `mergeSections`; a refused one drops them, since this token won't get to see them again.
     func mergeNotifications(_ loads: [Account.ID: AccountLoad]) -> [AccountNotification] {
-        accounts.flatMap { account in
-            (loads[account.id]?.notifications ?? [])
-                .map { AccountNotification(account: account, notification: $0) }
+        accounts.flatMap { account -> [AccountNotification] in
+            guard let load = loads[account.id], load.notificationsSucceeded || load.inboxForbidden else {
+                return notifications.filter { $0.account.isSameIdentity(as: account) }
+            }
+            return load.notifications.map { AccountNotification(account: account, notification: $0) }
         }
     }
 

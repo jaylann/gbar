@@ -119,6 +119,10 @@ struct GitHubClient: GitHubAPI {
         // via 304s, without writing private-repo PR/review bodies to disk at rest. A cold launch
         // pays one full poll before the cache warms.
         config.urlCache = URLCache(memoryCapacity: 16 << 20, diskCapacity: 0)
+        // How long a silent host may hold a request (the default is 60). An account's requests run
+        // one after the other and a refresh waits for all accounts, so this is what an Enterprise
+        // host behind a disconnected VPN costs every other account.
+        config.timeoutIntervalForRequest = 20
         return URLSession(configuration: config)
     }()
 
@@ -207,8 +211,12 @@ struct GitHubClient: GitHubAPI {
         for chunk in refs.chunked(into: Self.graphQLBatchSize) {
             let payload = GitHubGraphQL.batchQuery(for: chunk)
             let request = try makeGraphQLRequest(url: endpoint, body: payload)
-            let data = try await execute(request)
-            let bundles = try GitHubGraphQL.decodeBatch(data, for: chunk)
+            let (data, response) = try await executeWithResponse(request)
+            let bundles = try GitHubGraphQL.decodeBatch(
+                data,
+                for: chunk,
+                rateLimitReset: Self.rateLimitReset(from: response)
+            )
             result.merge(bundles) { _, new in new }
         }
         return result

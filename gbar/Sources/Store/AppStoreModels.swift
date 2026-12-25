@@ -60,9 +60,19 @@ struct AccountRelease: Identifiable {
 struct LoadedSection: Identifiable {
     let id: String
     let title: String
-    let items: [AccountItem]
+    /// The search text `items` came from. Editing a saved query keeps its id, so this is what tells
+    /// rows that may outlive a failed poll from answers to a question nobody asks any more.
+    let query: String
+    var items: [AccountItem]
     /// Which tab the section renders under, carried over from `SearchQuery.Section.resolvedKind`.
     let kind: SearchQuery.Section.Kind
+
+    /// The same section with only the items that pass.
+    func filteringItems(_ isIncluded: (AccountItem) -> Bool) -> Self {
+        var copy = self
+        copy.items = items.filter(isIncluded)
+        return copy
+    }
 }
 
 /// The rolled-up CI status for one PR plus its per-check detail rows, hydrated lazily
@@ -106,8 +116,8 @@ struct PRState {
 /// merged back on it. Value type with `Sendable` members → implicit `Sendable`.
 struct AccountLoad {
     let account: Account
-    /// Section results keyed by `SearchQuery.Section.id`. A missing key means that query
-    /// failed for this account (so the merged section can still show other accounts' rows).
+    /// Section results keyed by `SearchQuery.Section.id`. A missing key means that query failed
+    /// for this account, or wasn't asked any more — the merge then keeps the rows it had.
     var sections: [String: [SearchIssue]] = [:]
     var notifications: [GitHubNotification] = []
     /// Whether the `/notifications` fetch succeeded this poll. The notification diff advances
@@ -128,6 +138,14 @@ struct AccountLoad {
     var starredSucceeded = false
     /// What went wrong along the way: an expired session, a rate limit, a message to show.
     var failures = AppStore.LoadFailures()
+
+    /// The load of an account whose token is gone from the Keychain (a new Mac, a denied Keychain
+    /// prompt): nothing to ask GitHub with, which is an expired session and not an empty one.
+    static func withoutToken(_ account: Account) -> Self {
+        var load = Self(account: account)
+        load.failures.sessionExpired = true
+        return load
+    }
 }
 
 /// State of an in-place re-authentication (device flow) kicked off from the 401 prompt for a
@@ -144,6 +162,8 @@ enum ReauthStatus: Equatable {
     case starting
     /// Waiting for the user to enter `code` in the browser and approve.
     case awaitingAuthorization(code: String)
+    /// Signed in again; the first refresh with the new token is running.
+    case finishing
     /// The reconnect attempt failed; carries a friendly message.
     case failed(String)
 }

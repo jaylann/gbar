@@ -27,9 +27,11 @@ extension AppStore {
         var expired = false
         for account in scoped {
             guard notifications.contains(where: { $0.account.id == account.id && $0.notification.unread }),
-                  let fetchedAt = inboxFetchedAt[account.id],
-                  let token = tokenForAccount(account) else { continue }
-            let api = makeAPI(account.apiBaseURL, token)
+                  let fetchedAt = inboxFetchedAt[account.id] else { continue }
+            guard let api = actionAPI(for: account) else {
+                expired = true
+                continue
+            }
             do {
                 try await api.markAllNotificationsRead(lastReadAt: fetchedAt)
                 dropNotifications(forAccount: account.id)
@@ -50,8 +52,8 @@ extension AppStore {
         // message would silently drop the generic failure.
         if expired {
             lastErrorMessage = failed
-                ? "Session expired — reconnect in Settings. Some notifications couldn't be marked read."
-                : "Session expired — reconnect in Settings."
+                ? "\(AuthErrorCopy.sessionExpired) Some notifications couldn't be marked read."
+                : AuthErrorCopy.sessionExpired
         } else {
             lastErrorMessage = failed ? "Couldn't mark all notifications as read." : nil
         }

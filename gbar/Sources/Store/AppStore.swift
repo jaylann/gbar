@@ -100,20 +100,21 @@ final class AppStore {
     var hasLoadedRepoFeeds = false
     var isRefreshing = false
     var lastErrorMessage: String?
-    /// When GitHub last rate-limited a load (from `Retry-After` / `X-RateLimit-Reset`), the time
-    /// access is expected back. The poll loop backs off until then instead of re-polling into
-    /// GitHub's secondary rate limit; `nil` when not rate-limited. Recomputed every refresh.
+    /// When GitHub last rate-limited us (from `Retry-After` / `X-RateLimit-Reset`), the time access
+    /// is expected back. The poll loop and every refresh the user didn't ask for hold off until
+    /// then (see `isRateLimited`); `nil` when not rate-limited. Recomputed every refresh, and
+    /// raised by a CI hydration wave that runs into a limit of its own.
     var rateLimitedUntil: Date?
-    var sessionExpired = false
-    /// The account whose token last returned a 401, if any — drives the per-account "Reconnect
-    /// <login>" prompt (see `AppStore+Reauth`). `nil` when no session is expired. If several
-    /// accounts expire at once, this tracks the first in account order — a documented v1
-    /// simplification; the user can repeat the reconnect for the next one.
-    private(set) var expiredAccountID: Account.ID?
-    /// Progress of an in-place device-flow reconnect triggered from the 401 prompt. `.idle`
-    /// except while a reconnect is running (or just failed). Driven by `reconnect(openURL:)` in
-    /// `AppStore+Reauth` (internal setter so that extension can update it).
+    /// Every account whose session is gone: its token was rejected (401), or is missing from the
+    /// Keychain. Views read `sessionExpired`, `expiredAccount` and `isSessionExpired(_:)` (see
+    /// `AppStore+Reauth`); written by the refresh, by user actions and by `reconnect`.
+    var expiredAccountIDs: Set<Account.ID> = []
+    /// Progress of an in-place device-flow reconnect. `.idle` except while one is running (or just
+    /// failed). Driven by `reconnect(accountID:openURL:)` in `AppStore+Reauth`.
     var reauthStatus: ReauthStatus = .idle
+    /// The account `reauthStatus` is about; `nil` while that is `.idle`. One reconnect runs at a
+    /// time, however many accounts are expired.
+    var reauthAccountID: Account.ID?
     /// True once at least one refresh has completed — lets the UI tell "first load"
     /// (show a skeleton) apart from "loaded and genuinely empty" (show caught-up).
     private(set) var hasLoaded = false
@@ -255,6 +256,19 @@ final class AppStore {
     /// Last observed OS-level notification authorization; nil until first queried. Not
     /// persisted — always re-read live so it tracks System Settings.
     var notificationAuthStatus: NotificationAuthStatus?
+
+    // MARK: Wake and network recovery
+
+    /// Reports that the Mac woke up or the network came back. Injected by the app
+    /// (`StatusItemController`) like `notifier`; nil in tests that don't exercise it.
+    @ObservationIgnored
+    var recoveryMonitor: (any RecoveryMonitoring)? {
+        didSet { recoveryMonitor?.onRecovery = { [weak self] in self?.recoveryDetected() } }
+    }
+
+    /// The pending or running refresh after a recovery signal (see `recoveryDetected`).
+    @ObservationIgnored
+    var recoveryTask: Task<Void, Never>?
 
     // MARK: Launch at login
 
@@ -517,29 +531,23 @@ extension AppStore {
             if !isSignedIn { hasLoaded = true }
             return
         }
+        // The previous error state stays up until this run has an answer (`applyErrorState`).
+        // Clearing it here would show "Nothing needs you right now" for the length of every refresh
+        // to someone who is offline or signed out.
         isRefreshing = true
-        lastErrorMessage = nil
-        // Clear both halves of the expired-session state together — leaving `expiredAccountID`
-        // behind would let `expiredAccount` resolve a stale account mid-refresh, before
-        // `applyErrorState` recomputes the pair.
-        sessionExpired = false
-        expiredAccountID = nil
-        rateLimitedUntil = nil
         defer { isRefreshing = false }
 
-        // One API client per account (skipping any whose token has gone missing), reused for
-        // both the section load and CI hydration.
-        let accountAPIs = currentAccountAPIs()
-        guard !accountAPIs.isEmpty else {
-            hasLoaded = true
-            return
-        }
-
+        // One API client per account, reused for both the section load and CI hydration.
+        let apis = currentAPIs()
         let queries = savedQueries
         var loadsByAccount: [Account.ID: AccountLoad] = [:]
         await withTaskGroup(of: AccountLoad.self) { group in
-            for pair in accountAPIs {
-                group.addTask { await Self.load(account: pair.account, api: pair.api, queries: queries) }
+            for account in accounts {
+                guard let api = apis[account.id] else {
+                    loadsByAccount[account.id] = .withoutToken(account)
+                    continue
+                }
+                group.addTask { await Self.load(account: account, api: api, queries: queries) }
             }
             for await load in group {
                 loadsByAccount[load.account.id] = load
@@ -565,39 +573,42 @@ extension AppStore {
         mergeStarred(loadsByAccount)
         applyErrorState(from: loadsByAccount)
 
-        kickOffHydration(accountAPIs: accountAPIs)
+        // An account that stopped answering would only stall the many more hydration requests too.
+        // Leaving it out keeps what is known about its PRs and feeds.
+        kickOffHydration(apis: apis.filter { loadsByAccount[$0.key]?.failures.endsLoad != true })
         hasLoaded = true
     }
 
     /// Fire the non-blocking CI + per-repo-feed hydration waves, unless we're rate-limited — those
     /// are an N+1 over the PR list, so skipping them while limited avoids digging the hole deeper
     /// (the sections/notifications that already loaded still show; feeds rehydrate next poll).
-    private func kickOffHydration(accountAPIs: [(account: Account, api: GitHubAPI)]) {
-        let apis = Dictionary(uniqueKeysWithValues: accountAPIs.map { ($0.account.id, $0.api) })
-        guard !hydrationSkippedForRateLimit(apis: apis) else { return }
+    private func kickOffHydration(apis: [Account.ID: GitHubAPI]) {
+        guard !hydrationSkippedForRateLimit() else { return }
         hydrateChecks(for: sections, apis: apis)
         hydrateRepoFeeds(apis: apis)
     }
 
-    private func currentAccountAPIs() -> [(account: Account, api: GitHubAPI)] {
-        accounts.compactMap { account in
-            guard let token = tokenForAccount(account) else { return nil }
-            return (account, makeAPI(account.apiBaseURL, token))
+    /// A client for every account that has a token. One without is missing here.
+    private func currentAPIs() -> [Account.ID: GitHubAPI] {
+        accounts.reduce(into: [:]) { apis, account in
+            apis[account.id] = tokenForAccount(account).map { makeAPI(account.apiBaseURL, $0) }
         }
     }
 
-    /// Any 401 surfaces the reconnect prompt; otherwise the first non-auth error message wins.
-    /// Records which account expired (first in account order) so the prompt can offer a
-    /// per-account "Reconnect <login>" rather than a global sign-in.
+    /// Any expired session surfaces the reconnect prompt; otherwise the first other error message
+    /// (in account order) wins.
     private func applyErrorState(from loads: [Account.ID: AccountLoad]) {
         let failures = accounts.compactMap { loads[$0.id]?.failures }
-        let expired = accounts.first { loads[$0.id]?.failures.sessionExpired == true }
-        sessionExpired = expired != nil
-        expiredAccountID = expired?.id
+        expiredAccountIDs = Set(accounts.map(\.id).filter { id in
+            guard let failures = loads[id]?.failures else { return false }
+            // Not being reachable says nothing about the session, so an expired one stays expired.
+            return failures.sessionExpired || (failures.isUnreachable && expiredAccountIDs.contains(id))
+        })
+        settleFailedReconnect()
         // Back off to the latest reset any account reported (nil clears a prior limit).
         rateLimitedUntil = failures.compactMap(\.rateLimitedUntil).max()
-        if expired != nil {
-            lastErrorMessage = "Session expired — reconnect in Settings."
+        if sessionExpired {
+            lastErrorMessage = AuthErrorCopy.sessionExpired
         } else if let until = rateLimitedUntil {
             lastErrorMessage = AuthErrorCopy.rateLimitMessage(until: until)
         } else {
@@ -605,20 +616,11 @@ extension AppStore {
         }
     }
 
-    /// Flag one account's session as expired — used by quick actions on a 401 so the reconnect
-    /// prompt can offer a per-account "Reconnect <login>", matching the refresh path. Lives here
-    /// because `expiredAccountID` has a `private(set)` setter scoped to this file.
-    func markSessionExpired(accountID: Account.ID) {
-        sessionExpired = true
-        expiredAccountID = accountID
-    }
-
     /// Mark a notification thread read on the server (using its own account's token), then
     /// drop it from the local inbox once the call succeeds (pessimistic). On failure the item
     /// stays put and the error surfaces via `lastErrorMessage`.
     func markRead(_ item: AccountNotification) async {
-        guard let token = tokenForAccount(item.account) else { return }
-        let api = makeAPI(item.account.apiBaseURL, token)
+        guard let api = actionAPI(for: item.account) else { return }
         do {
             try await api.markNotificationRead(threadID: item.notification.id)
             notifications.removeAll { $0.id == item.id }
@@ -628,7 +630,6 @@ extension AppStore {
             // expired and prompt a reconnect rather than a generic, dead-end failure message.
             if case .http(401) = error as? GitHubClient.ClientError {
                 markSessionExpired(accountID: item.account.id)
-                lastErrorMessage = "Session expired — reconnect in Settings."
             } else {
                 lastErrorMessage = "Couldn't mark notification as read."
             }
@@ -645,14 +646,7 @@ extension AppStore {
 
     /// Drop an item (by composite id) from every loaded section — optimistic UI after a merge.
     func removeItem(id: AccountItem.ID) {
-        sections = sections.map { section in
-            LoadedSection(
-                id: section.id,
-                title: section.title,
-                items: section.items.filter { $0.id != id },
-                kind: section.kind
-            )
-        }
+        sections = sections.map { section in section.filteringItems { $0.id != id } }
     }
 }
 
@@ -682,9 +676,7 @@ extension AppStore {
         repoFeedsTask?.cancel()
         repoFeedsGeneration += 1
         lastErrorMessage = nil
-        sessionExpired = false
-        expiredAccountID = nil
-        reauthStatus = .idle
+        forgetExpiry(of: account.id)
         startPolling()
         // Force: a poll refresh may already be in flight, built from the account list *before* this
         // account was appended. A non-force call would coalesce onto it and return, leaving the new
@@ -708,6 +700,7 @@ extension AppStore {
         deleteToken(account.keychainKey)
         persistAccounts()
         if accountFilter == id { accountFilter = nil }
+        forgetExpiry(of: id)
         checksTask?.cancel()
         checksGeneration += 1
         repoFeedsTask?.cancel()
@@ -717,14 +710,7 @@ extension AppStore {
         // removed-account state. It nils itself only on normal completion, so nil it here.
         mergeReadinessTask?.cancel()
         mergeReadinessTask = nil
-        sections = sections.map { section in
-            LoadedSection(
-                id: section.id,
-                title: section.title,
-                items: section.items.filter { $0.account.id != id },
-                kind: section.kind
-            )
-        }
+        sections = sections.map { section in section.filteringItems { $0.account.id != id } }
         notifications.removeAll { $0.account.id == id }
         prChecks = prChecks.filter { $0.key.accountID != id }
         prGates = prGates.filter { $0.key.accountID != id }
@@ -786,10 +772,10 @@ extension AppStore {
         releases = []
         hasLoadedRepoFeeds = false
         hasLoaded = false
-        sessionExpired = false
-        expiredAccountID = nil
+        expiredAccountIDs = []
         rateLimitedUntil = nil
         reauthStatus = .idle
+        reauthAccountID = nil
         lastErrorMessage = nil
         // Reset every notification baseline so the next sign-in re-seeds silently instead of
         // firing a banner for every pre-existing item.

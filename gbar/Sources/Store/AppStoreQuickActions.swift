@@ -3,6 +3,17 @@ import Foundation
 // MARK: - Quick actions
 
 extension AppStore {
+    /// The client for something the user does to one account's data. Without a token there is no
+    /// session: nil, and the account is flagged for a reconnect just as on a 401, instead of the
+    /// action quietly doing nothing.
+    func actionAPI(for account: Account) -> GitHubAPI? {
+        guard let token = tokenForAccount(account) else {
+            markSessionExpired(accountID: account.id)
+            return nil
+        }
+        return makeAPI(account.apiBaseURL, token)
+    }
+
     /// Approve a pull request via its own account's client, optionally attaching a review
     /// message. On success we re-hydrate just this PR's gate so the Approve button disappears
     /// immediately (the viewer's review is strongly consistent). Merge, though, is gated on
@@ -11,8 +22,7 @@ extension AppStore {
     /// recompute lands, rather than blocking this call (and the inline composer) on it. An
     /// empty/whitespace-only message is sent as no body (plain approval).
     func approve(_ item: AccountItem, message: String? = nil) async {
-        guard let token = tokenForAccount(item.account) else { return }
-        let api = makeAPI(item.account.apiBaseURL, token)
+        guard let api = actionAPI(for: item.account) else { return }
         let issue = item.issue
         let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines)
         let body = (trimmed?.isEmpty ?? true) ? nil : trimmed
@@ -38,8 +48,7 @@ extension AppStore {
     /// a commit pushed since then is refused (409) instead of merged unseen. On success the PR is
     /// removed from every section (it's no longer open); failures surface via `lastErrorMessage`.
     func merge(_ item: AccountItem, method: MergeMethod) async {
-        guard let token = tokenForAccount(item.account) else { return }
-        let api = makeAPI(item.account.apiBaseURL, token)
+        guard let api = actionAPI(for: item.account) else { return }
         let issue = item.issue
         let ref = "\(issue.repositorySlug) #\(issue.number)"
         let head = prHydrationMark[PRCheckKey(accountID: item.account.id, prID: issue.id)]?.head.sha
@@ -66,7 +75,6 @@ extension AppStore {
     func handleActionError(_ error: Error, verb: String, fallback: String, item: AccountItem) {
         if case .http(401) = error as? GitHubClient.ClientError {
             markSessionExpired(accountID: item.account.id)
-            lastErrorMessage = "Session expired — reconnect in Settings."
         } else {
             lastErrorMessage = fallback
         }

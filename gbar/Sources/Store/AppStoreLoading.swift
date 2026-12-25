@@ -6,6 +6,10 @@ import Foundation
 extension AppStore {
     /// Load one account's sections + inbox off the main actor. Never throws — errors are
     /// captured into the returned value so the merge step can surface them coherently.
+    ///
+    /// Stops at the first failure that the remaining requests would only repeat (`endsLoad`): they
+    /// run one after the other, so an unreachable host would hold up every account for minutes.
+    /// What wasn't asked counts as failed, never as empty.
     nonisolated static func load(
         account: Account,
         api: GitHubAPI,
@@ -17,11 +21,13 @@ extension AppStore {
             do {
                 load.sections[section.id] = try await api.searchIssues(section.query)
             } catch {
-                load.failures.classify(error, fallback: "Failed to load \(section.title).")
                 logFailure("search", account: account, error: error)
+                load.failures.classify(error, account: account, fallback: "Failed to load \(section.title).")
+                if load.failures.endsLoad { return load }
             }
         }
         await loadInbox(into: &load, using: api)
+        if load.failures.endsLoad { return load }
         await loadStarred(into: &load, using: api)
         return load
     }
@@ -39,7 +45,7 @@ extension AppStore {
                 // poll either. The Inbox tab says so; everything else about the account works.
                 load.inboxForbidden = true
             } else {
-                load.failures.classify(error, fallback: nil)
+                load.failures.classify(error, account: load.account, fallback: nil)
             }
         }
     }
@@ -59,23 +65,35 @@ extension AppStore {
     /// Accumulates the failure signals from one account's load — expired session, a friendly
     /// message, and a rate-limit reset — so the load helpers can fold each caught error in.
     struct LoadFailures {
+        /// The token was rejected, or there is none.
         var sessionExpired = false
+        /// The host didn't answer: offline, a dead VPN, a timeout.
+        var isUnreachable = false
         var message: String?
         /// When access is expected back after a rate limit. The poll loop backs off to the latest
         /// such time across accounts. nil when nothing was rate-limited this poll.
         var rateLimitedUntil: Date?
 
-        /// Fold one failure in: a 401 flags the expired session; a rate limit records the reset;
-        /// otherwise apply `fallback` (a `nil` fallback is the inbox case — don't clobber a more
-        /// important section error already set this pass).
-        mutating func classify(_ error: Error, fallback: String?) {
+        /// Whether every further request for the account would fail the same way. After repeated
+        /// 401s GitHub also locks out the user's valid credentials for a while.
+        var endsLoad: Bool {
+            sessionExpired || isUnreachable
+        }
+
+        /// Fold one failure in: a 401 flags the expired session; a transport error the unreachable
+        /// host; a rate limit records the reset; otherwise apply `fallback` (a `nil` fallback is
+        /// the inbox case — don't clobber a more important section error already set this pass).
+        mutating func classify(_ error: Error, account: Account, fallback: String?) {
             switch error as? GitHubClient.ClientError {
             case .http(401):
                 sessionExpired = true
-                message = "Session expired — reconnect in Settings."
+                message = AuthErrorCopy.sessionExpired
             case let .rateLimited(until):
-                rateLimitedUntil = until ?? Date().addingTimeInterval(60)
+                rateLimitedUntil = until ?? Date().addingTimeInterval(AppStore.defaultBackOff)
                 if message == nil { message = AuthErrorCopy.rateLimitMessage(until: until) }
+            case nil where error is URLError:
+                isUnreachable = true
+                message = AuthErrorCopy.unreachable(account.apiBaseURL)
             default:
                 if let fallback {
                     message = fallback
@@ -89,7 +107,8 @@ extension AppStore {
         mutating func noteDecorative(_ error: Error) {
             switch error as? GitHubClient.ClientError {
             case .http(401): sessionExpired = true
-            case let .rateLimited(until): rateLimitedUntil = until ?? Date().addingTimeInterval(60)
+            case let .rateLimited(until):
+                rateLimitedUntil = until ?? Date().addingTimeInterval(AppStore.defaultBackOff)
             default: break
             }
         }

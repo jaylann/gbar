@@ -201,15 +201,22 @@ extension AppStore {
         // Prune entries for PRs no longer in the list so a dropped-out PR's stale CI dot can't
         // linger (and `prChecks` can't grow unbounded). Prune the notification baseline the same
         // way so a PR that leaves every section doesn't retain a stale `lastCheckStatus` (bug #5).
-        // A PR still in the list but whose fetch fails keeps its key here (it's in `prs`), so its
-        // baseline survives — that's what protects bug #3. The mark is pruned alongside so an
-        // unchanged PR that stays in the list keeps its reuse hint.
-        pruneHydrationMaps(keepingLive: Set(prs.map(\.key)))
+        // A PR still in the list keeps its key even when its fetch fails or its account can't be
+        // asked right now, so its baseline survives — that's what protects bug #3. The mark is
+        // pruned alongside so an unchanged PR that stays in the list keeps its reuse hint.
+        pruneHydrationMaps(keepingLive: Self.prKeys(in: sections))
         guard !prs.isEmpty else {
             checksTask = nil
             return
         }
         checksTask = checksWave(prs: prs, generation: checksGeneration)
+    }
+
+    /// Every PR in `sections`, rows carried over from an earlier poll included.
+    private static func prKeys(in sections: [LoadedSection]) -> Set<PRCheckKey> {
+        Set(sections.flatMap(\.items).filter(\.issue.isPullRequest).map {
+            PRCheckKey(accountID: $0.account.id, prID: $0.issue.id)
+        })
     }
 
     /// Prune the per-PR hydration + CI-baseline maps down to `live` — the PR keys still present in
@@ -232,14 +239,14 @@ extension AppStore {
     /// and mark the repo feeds loaded so the Actions/Releases tabs show their empty/nudge state —
     /// not a perpetual skeleton — even when the *first* poll is the one that's rate-limited.
     /// Returns `false` (hydrate normally) when not rate-limited.
-    func hydrationSkippedForRateLimit(apis: [Account.ID: GitHubAPI]) -> Bool {
-        guard rateLimitedUntil.map({ $0 > Date() }) == true else { return false }
+    func hydrationSkippedForRateLimit() -> Bool {
+        guard isRateLimited else { return false }
         // Supersede any wave still in flight from the previous poll: its `pending` snapshot predates
         // this prune, so letting it publish would re-add the exact stale keys pruned below (and it
         // would keep burning the rate-limited budget).
         checksTask?.cancel()
         checksGeneration += 1
-        pruneHydrationMaps(keepingLive: Set(distinctPRFetches(from: sections, apis: apis).map(\.key)))
+        pruneHydrationMaps(keepingLive: Self.prKeys(in: sections))
         hasLoadedRepoFeeds = true
         return true
     }
@@ -273,7 +280,9 @@ extension AppStore {
     /// the same `deriveGate`/`ciRollup` logic the REST path uses, and fold the results via the shared
     /// publish path. Returns the PRs that still need REST hydration — those on an account whose batch
     /// threw (a GHE server missing a field, a transport error) or a PR the batch couldn't resolve
-    /// (no access). Each bundle's repo merge info is folded into `repoMergeInfo` so a later gate-only
+    /// (no access). A rate-limited account gets no fallback, since REST costs up to three requests
+    /// per PR; its PRs keep the CI state they had. Each bundle's repo merge info is folded into `repoMergeInfo` so a
+    /// later gate-only
     /// `refreshPRState` after an approval still finds it. Stale runs (a superseded generation) bail.
     private func drainBatched(prs: [PRFetch], issueByKey: [PRCheckKey: SearchIssue], generation: Int) async
         -> [PRFetch]
@@ -289,7 +298,14 @@ extension AppStore {
             // write issued after it, matching the REST drain's per-fetch stamping (#84). Ticked on
             // the actor here since the fetch below is the only suspension point.
             let issueSeq = accountPRs.reduce(into: [PRCheckKey: Int]()) { $0[$1.key] = nextGateWriteSeq() }
-            guard let bundles = try? await api.pullRequestBatch(refs) else {
+            let bundles: [PRRef: PullRequestBundle]
+            do {
+                bundles = try await api.pullRequestBatch(refs)
+            } catch let GitHubClient.ClientError.rateLimited(until) {
+                guard checksGeneration == generation else { return [] }
+                recordRateLimit(until: until)
+                continue
+            } catch {
                 // Whole-account failure → REST fallback for all of its PRs.
                 fallback.append(contentsOf: accountPRs)
                 continue

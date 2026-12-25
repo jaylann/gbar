@@ -29,6 +29,8 @@ final class CallRecorder: @unchecked Sendable {
     private var _pullRequestCount = 0
     private var _checkRunsCount = 0
     private var _batchCount = 0
+    private var _inboxCount = 0
+    private var _starredCount = 0
 
     /// Total `pullRequest` calls received — lets a test assert the post-approve poll retried.
     var pullRequestCount: Int {
@@ -76,6 +78,24 @@ final class CallRecorder: @unchecked Sendable {
 
     var merges: [Merge] {
         lock.withLock { _merges }
+    }
+
+    /// Total `notifications` and `starredRepos` calls received — lets a test assert that a load
+    /// stopped before reaching them.
+    var inboxCount: Int {
+        lock.withLock { _inboxCount }
+    }
+
+    var starredCount: Int {
+        lock.withLock { _starredCount }
+    }
+
+    func recordInbox() {
+        lock.withLock { _inboxCount += 1 }
+    }
+
+    func recordStarred() {
+        lock.withLock { _starredCount += 1 }
     }
 
     /// Total `searchIssues` calls received — lets a test assert a refresh ran as a single wave.
@@ -126,6 +146,8 @@ final class CallRecorder: @unchecked Sendable {
 struct FakeGitHubAPI: GitHubAPI {
     /// Results keyed by exact query string.
     var resultsByQuery: [String: [SearchIssue]] = [:]
+    /// Queries that throw instead, keyed by exact query string — the others still succeed.
+    var errorsByQuery: [String: Error] = [:]
     /// Result returned when a query has no explicit stub.
     var defaultResult: [SearchIssue] = []
     /// Result returned from `notifications()`.
@@ -171,6 +193,8 @@ struct FakeGitHubAPI: GitHubAPI {
     /// Returned by `releases(repo:)`, keyed by exact slug (falling back to the default).
     var releasesByRepo: [String: [Release]] = [:]
     var releasesResult: [Release] = []
+    /// Repos whose runs and releases both throw, keyed by exact slug.
+    var feedErrorsByRepo: [String: Error] = [:]
 
     func currentUser() async throws -> GitHubUser {
         if let error {
@@ -181,7 +205,7 @@ struct FakeGitHubAPI: GitHubAPI {
 
     func searchIssues(_ query: String) async throws -> [SearchIssue] {
         recorder.recordSearch()
-        if let error {
+        if let error = errorsByQuery[query] ?? error {
             throw error
         }
         return resultsByQuery[query] ?? defaultResult
@@ -263,6 +287,7 @@ struct FakeGitHubAPI: GitHubAPI {
     }
 
     func notifications() async throws -> [GitHubNotification] {
+        recorder.recordInbox()
         if let error = notificationsError ?? error {
             throw error
         }
@@ -270,6 +295,7 @@ struct FakeGitHubAPI: GitHubAPI {
     }
 
     func starredRepos() async throws -> [String] {
+        recorder.recordStarred()
         if let error = starredError ?? error {
             throw error
         }
@@ -277,14 +303,14 @@ struct FakeGitHubAPI: GitHubAPI {
     }
 
     func workflowRuns(repo: String) async throws -> [WorkflowRun] {
-        if let error {
+        if let error = feedErrorsByRepo[repo] ?? error {
             throw error
         }
         return workflowRunsByRepo[repo] ?? workflowRunsResult
     }
 
     func releases(repo: String) async throws -> [Release] {
-        if let error {
+        if let error = feedErrorsByRepo[repo] ?? error {
             throw error
         }
         return releasesByRepo[repo] ?? releasesResult

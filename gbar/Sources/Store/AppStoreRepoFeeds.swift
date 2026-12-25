@@ -131,31 +131,40 @@ extension AppStore {
         part != "." && part != ".." && part.unicodeScalars.allSatisfy(slugComponentChars.contains)
     }
 
+    /// What one `RepoRef` came back with. A nil feed failed; an empty one is an answer.
+    struct RepoFeedLoad {
+        let ref: RepoRef
+        let runs: [AccountActionRun]?
+        let releases: [AccountRelease]?
+    }
+
     /// Best-effort Actions + Releases hydration across the watched repos. Supersedes any prior
     /// wave, then fetches each repo's recent runs and releases with capped concurrency, folding
     /// the results into `actionRuns`/`releases` (sorted newest-first, display-capped). Stale runs
-    /// (a superseded `generation`) drop their writes.
+    /// (a superseded `generation`) drop their writes. `apis` leaves out the accounts that can't be
+    /// asked right now; they keep their rows.
     func hydrateRepoFeeds(apis: [Account.ID: GitHubAPI]) {
         repoFeedsTask?.cancel()
         repoFeedsGeneration += 1
         let refs = watchedRepoRefs(apis: apis)
         guard !refs.isEmpty else {
-            // Nothing watched (or no usable client): clear the feeds and mark loaded so the tabs
-            // show the "add repos" nudge rather than a perpetual skeleton.
-            actionRuns = []
-            releases = []
-            hasLoadedRepoFeeds = true
+            // Nothing watched (or no usable client): publish what that leaves and mark loaded so
+            // the tabs show the "add repos" nudge rather than a perpetual skeleton.
+            publishRepoFeeds([], apis: apis)
             repoFeedsTask = nil
             return
         }
-        repoFeedsTask = repoFeedsWave(refs: refs, generation: repoFeedsGeneration)
+        repoFeedsTask = repoFeedsWave(refs: refs, apis: apis, generation: repoFeedsGeneration)
     }
 
-    private func repoFeedsWave(refs: [RepoRef], generation: Int) -> Task<Void, Never> {
+    private func repoFeedsWave(
+        refs: [RepoRef],
+        apis: [Account.ID: GitHubAPI],
+        generation: Int
+    )
+    -> Task<Void, Never> {
         Task { [weak self] in
-            let collected = await withTaskGroup(
-                of: (runs: [AccountActionRun], releases: [AccountRelease]).self
-            ) { group -> (runs: [AccountActionRun], releases: [AccountRelease]) in
+            let loads = await withTaskGroup(of: RepoFeedLoad.self) { group -> [RepoFeedLoad] in
                 var next = 0
                 func schedule() {
                     guard next < refs.count else { return }
@@ -166,44 +175,75 @@ extension AppStore {
                 for _ in 0..<Self.checksConcurrency {
                     schedule()
                 }
-                var runs: [AccountActionRun] = []
-                var rels: [AccountRelease] = []
-                while let part = await group.next() {
-                    runs.append(contentsOf: part.runs)
-                    rels.append(contentsOf: part.releases)
+                var loads: [RepoFeedLoad] = []
+                while let load = await group.next() {
+                    loads.append(load)
                     schedule()
                 }
-                return (runs, rels)
+                return loads
             }
             guard let self, self.repoFeedsGeneration == generation, !Task.isCancelled else { return }
-            self.actionRuns = collected.runs
-                .sorted { $0.run.updatedAt > $1.run.updatedAt }
-                .prefix(Self.actionRunsDisplayCap)
-                .map(\.self)
-            self.releases = collected.releases
-                .sorted { $0.release.sortDate > $1.release.sortDate }
-                .prefix(Self.releasesDisplayCap)
-                .map(\.self)
-            self.hasLoadedRepoFeeds = true
+            self.publishRepoFeeds(loads, apis: apis)
             self.repoFeedsTask = nil
         }
     }
 
+    /// Fold one wave's answers into the two feeds. A feed that failed, or whose account wasn't asked
+    /// (missing from `apis`), keeps its previous rows — unless the repo is no longer watched or the
+    /// account no longer connected.
+    private func publishRepoFeeds(_ loads: [RepoFeedLoad], apis: [Account.ID: GitHubAPI]) {
+        let watched = Set(watchlist.compactMap { Self.normalizedSlug($0)?.lowercased() })
+        func isUnanswered(_ account: Account, repo: String, failed: Set<String>) -> Bool {
+            accounts.contains(where: account.isSameIdentity)
+                && watched.contains(repo.lowercased())
+                && (apis[account.id] == nil || failed.contains(Self.feedKey(account, repo: repo)))
+        }
+        let failedRuns = Set(loads.filter { $0.runs == nil }.map { Self.feedKey($0.ref.account, repo: $0.ref.slug) })
+        let keptRuns = actionRuns.filter { isUnanswered($0.account, repo: $0.repo, failed: failedRuns) }
+        actionRuns = (loads.flatMap { $0.runs ?? [] } + keptRuns)
+            .sorted { $0.run.updatedAt > $1.run.updatedAt }
+            .prefix(Self.actionRunsDisplayCap)
+            .map(\.self)
+        let failedReleases = Set(
+            loads.filter { $0.releases == nil }.map { Self.feedKey($0.ref.account, repo: $0.ref.slug) }
+        )
+        let keptReleases = releases.filter { isUnanswered($0.account, repo: $0.repo, failed: failedReleases) }
+        releases = (loads.flatMap { $0.releases ?? [] } + keptReleases)
+            .sorted { $0.release.sortDate > $1.release.sortDate }
+            .prefix(Self.releasesDisplayCap)
+            .map(\.self)
+        hasLoadedRepoFeeds = true
+    }
+
+    private static func feedKey(_ account: Account, repo: String) -> String {
+        "\(account.id)\n\(repo.lowercased())"
+    }
+
     /// Fetch one repo's runs and releases concurrently, tagging each with its account + slug.
-    /// Best-effort: a failed endpoint yields an empty list for that feed (a repo an account can't
-    /// see just contributes nothing), never an error.
-    private nonisolated static func fetchRepoFeed(
-        _ ref: RepoRef
-    ) async
-    -> (runs: [AccountActionRun], releases: [AccountRelease]) {
-        async let runsResult = try? ref.api.workflowRuns(repo: ref.slug)
-        async let releasesResult = try? ref.api.releases(repo: ref.slug)
-        let runs = await (runsResult ?? []).map { AccountActionRun(account: ref.account, repo: ref.slug, run: $0) }
-        // Drafts have no publish date and read as noise in a "what shipped" digest — drop them.
-        let releases = await (releasesResult ?? [])
-            .filter { !$0.draft }
-            .map { AccountRelease(account: ref.account, repo: ref.slug, release: $0) }
-        return (runs, releases)
+    /// Best-effort: never throws, a failed endpoint is a nil feed.
+    private nonisolated static func fetchRepoFeed(_ ref: RepoRef) async -> RepoFeedLoad {
+        async let runs = answer { try await ref.api.workflowRuns(repo: ref.slug) }
+        async let releases = answer { try await ref.api.releases(repo: ref.slug) }
+        return await RepoFeedLoad(
+            ref: ref,
+            runs: runs?.map { AccountActionRun(account: ref.account, repo: ref.slug, run: $0) },
+            // Drafts have no publish date and read as noise in a "what shipped" digest — drop them.
+            releases: releases?
+                .filter { !$0.draft }
+                .map { AccountRelease(account: ref.account, repo: ref.slug, release: $0) }
+        )
+    }
+
+    /// The rows a feed request returned, or nil when it failed. A refusal (404, 403) is an answer:
+    /// every account asks for every watched repo, and one that can't see it just has no rows.
+    private nonisolated static func answer<Row: Sendable>(_ request: () async throws -> [Row]) async -> [Row]? {
+        do {
+            return try await request()
+        } catch GitHubClient.ClientError.http(403), GitHubClient.ClientError.http(404) {
+            return []
+        } catch {
+            return nil
+        }
     }
 }
 

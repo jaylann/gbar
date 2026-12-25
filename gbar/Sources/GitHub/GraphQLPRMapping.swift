@@ -9,9 +9,19 @@ extension GitHubGraphQL {
     /// the ref. Per-node nulls (a repo/PR the viewer can't see, or a repo you lost access to) are
     /// tolerated — that ref is simply absent, exactly like a failed REST fetch. Throws
     /// `GitHubClient.ClientError.graphQL` only when the whole response is unusable (top-level
-    /// `errors` with no `data`), so the caller can fall back to REST.
-    static func decodeBatch(_ data: Data, for refs: [PRRef]) throws -> [PRRef: PullRequestBundle] {
+    /// `errors` with no `data`), so the caller can fall back to REST — or `.rateLimited`, when that
+    /// is what the errors say, so it doesn't. `rateLimitReset` is when the response's headers say a
+    /// limit would end.
+    static func decodeBatch(
+        _ data: Data,
+        for refs: [PRRef],
+        rateLimitReset: Date? = nil
+    ) throws
+    -> [PRRef: PullRequestBundle] {
         let response = try decoder.decode(Response.self, from: data)
+        if response.errors?.contains(where: \.isRateLimit) == true {
+            throw GitHubClient.ClientError.rateLimited(until: rateLimitReset)
+        }
         guard let repos = response.data?.repos else {
             let message = response.errors?.first?.message ?? "GraphQL response carried no data"
             throw GitHubClient.ClientError.graphQL(message)
@@ -53,7 +63,15 @@ extension GitHubGraphQL {
     }
 
     struct GraphQLError: Decodable {
+        let type: String?
         let message: String
+
+        /// GraphQL reports a spent budget as HTTP 200 with a typed error (both spellings are in
+        /// use), and a secondary limit by its message alone.
+        var isRateLimit: Bool {
+            type == "RATE_LIMITED" || type == "RATE_LIMIT"
+                || message.localizedCaseInsensitiveContains("secondary rate limit")
+        }
     }
 
     /// The `data` object — its keys are the per-PR `r{i}` aliases. Decoded through a dynamic

@@ -79,6 +79,9 @@ struct AccountsPane: View {
                 SectionHeader(title: "Connected", count: store.accounts.count)
                 ForEach(store.accounts) { account in
                     accountRow(account)
+                    if store.isSessionExpired(account) || store.reauthAccountID == account.id {
+                        ExpiredSessionView(store: store, account: account)
+                    }
                 }
             }
         }

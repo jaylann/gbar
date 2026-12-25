@@ -1,16 +1,22 @@
 import SwiftUI
 
-/// A quiet notice above a tab's content: what went wrong or what's missing, with an optional way to
-/// fix it. Never replaces the rows below it.
+/// A quiet notice above a tab's content: what went wrong, what's missing or what is under way, with
+/// an optional way to act on it. Never replaces the rows below it.
 struct MenuBanner: View {
     let message: String
+    /// Show a spinner instead of the warning sign.
+    var isProgress = false
     var actionTitle: String?
     var action: (() -> Void)?
 
     var body: some View {
         HStack(spacing: Theme.Spacing.xs) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(Theme.Palette.pending)
+            if isProgress {
+                ProgressView().controlSize(.small)
+            } else {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(Theme.Palette.pending)
+            }
             Text(message)
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
@@ -31,8 +37,9 @@ struct MenuBanner: View {
 #if DEBUG
 #Preview("MenuBanner") {
     VStack(spacing: 0) {
-        MenuBanner(message: "Couldn't reach github.com. Check your connection.")
-        MenuBanner(message: "Session expired — reconnect in Settings.", actionTitle: "Reconnect") {}
+        MenuBanner(message: "Couldn't reach github.com. Check your connection and try again.")
+        MenuBanner(message: AuthErrorCopy.sessionExpired, actionTitle: "Reconnect octocat") {}
+        MenuBanner(message: "Starting reconnect…", isProgress: true)
     }
     .frame(width: Theme.Layout.popoverWidth)
 }

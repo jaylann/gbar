@@ -19,6 +19,10 @@ final class StatusItemController: NSObject, NSApplicationDelegate {
     /// toggle "Launch at login" without importing `ServiceManagement`. `@MainActor` like the store.
     private let launchAtLoginService = LaunchAtLoginService()
 
+    /// Tells the store when the Mac wakes up or the network comes back, so it refreshes right away
+    /// instead of at the next poll.
+    private let recoveryMonitor = RecoveryMonitor()
+
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
     /// Outside-click / app-resign monitors, live only while the popover is shown. Installed in
@@ -38,6 +42,9 @@ final class StatusItemController: NSObject, NSApplicationDelegate {
         // reflects reality from the first open.
         store.launchAtLogin = launchAtLoginService
         store.refreshLaunchAtLoginStatus()
+
+        store.recoveryMonitor = recoveryMonitor
+        recoveryMonitor.start()
 
         let content = NSHostingController(
             rootView: MenuContentView(store: store) { [weak self] in self?.openSettings() }

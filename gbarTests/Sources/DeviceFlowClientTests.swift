@@ -184,6 +184,46 @@ final class DeviceFlowClientTests: XCTestCase {
         XCTAssertEqual(counter.count, 2)
     }
 
+    /// A dropped connection mid-poll must not throw away a code the user may already have entered.
+    func testPollForTokenRetriesAfterANetworkError() async throws {
+        let counter = CallCounter()
+        MockURLProtocol.handler = { request in
+            switch counter.next() {
+            case 1: throw URLError(.networkConnectionLost)
+            default: try Self.ok(request, json: #"{"access_token": "gho_token"}"#)
+            }
+        }
+
+        let token = try await makeClient().pollForToken(makeCode())
+
+        XCTAssertEqual(token, "gho_token")
+        XCTAssertEqual(counter.count, 2)
+    }
+
+    /// Retrying ends with the code, not never.
+    func testPollForTokenGivesUpOfflineOnceTheCodeExpires() async {
+        MockURLProtocol.handler = { _ in throw URLError(.notConnectedToInternet) }
+
+        await assertPollThrows(.expiredToken, code: makeCode(expiresIn: 1))
+    }
+
+    /// A cancelled request is somebody stopping the sign-in, not a blip.
+    func testPollForTokenStopsWhenCancelled() async throws {
+        let counter = CallCounter()
+        MockURLProtocol.handler = { _ in
+            _ = counter.next()
+            throw URLError(.cancelled)
+        }
+
+        do {
+            _ = try await makeClient().pollForToken(makeCode())
+            XCTFail("Expected pollForToken to throw")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .cancelled)
+        }
+        XCTAssertEqual(counter.count, 1)
+    }
+
     func testPollForTokenAccessDeniedThrows() async {
         MockURLProtocol.handler = { request in
             try Self.ok(request, json: #"{"error": "access_denied"}"#)

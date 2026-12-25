@@ -97,9 +97,10 @@ struct MenuContentView: View {
             // tall; the sign-in prompt sizes to its content (`maxHeight` on the container caps both).
             .frame(minHeight: store.isSignedIn ? Theme.Layout.popoverMinHeight : nil)
         }
-        // `refresh()` is single-flight, so opening the menu while the background poll loop is
+        // Refreshing is single-flight, so opening the menu while the background poll loop is
         // mid-fetch coalesces onto that run instead of overlapping it (see AppStore.refresh, #10).
-        .task { if store.isSignedIn { await store.refresh() } }
+        // While GitHub is limiting us it doesn't refresh at all; the button still does.
+        .task { if store.isSignedIn { await store.refreshUnlessLimited() } }
         // The search field unmounts when the list transiently empties (e.g. after mark-all-read or
         // before feeds finish loading). Reset the query so it doesn't reappear pre-populated and
         // silently filtering once data returns.
@@ -293,9 +294,10 @@ struct MenuContentView: View {
     }
 
     /// Show the search field and PR filter chips only when there's a loaded, filterable list —
-    /// not during first load, an expired session, or an empty store.
+    /// not during first load or over an empty store. An expired session doesn't matter: its rows,
+    /// and those of every other account, are still there to filter.
     private var showsFilters: Bool {
-        store.hasLoaded && !store.sessionExpired && !storeIsEmpty
+        store.hasLoaded && !storeIsEmpty
     }
 
     private func prList(query: String) -> some View {
@@ -361,10 +363,11 @@ struct MenuContentView: View {
         }
     }
 
-    /// The shared per-tab frame. When the tab has rows, show them under a quiet error banner
-    /// (a partial failure — or an expired session while data is still on screen — must never
-    /// blank a populated tab). A full-screen auth/error state takes over only when the whole
-    /// store is empty, so an unrelated tab's failure can't mask this tab's caught-up state.
+    /// The shared per-tab frame: a quiet status banner over the tab's rows or its empty state (a
+    /// partial failure — or an expired session while data is still on screen — must never blank a
+    /// populated tab, nor pass for "all clear" on an empty one). A full-screen auth/error state
+    /// takes over only when the whole store is empty, so an unrelated tab's failure can't mask this
+    /// tab's caught-up state.
     @ViewBuilder
     private func tabScaffold(
         isEmpty: Bool,
@@ -372,35 +375,37 @@ struct MenuContentView: View {
         @ViewBuilder content: () -> some View
     )
     -> some View {
-        if !isEmpty {
-            VStack(alignment: .leading, spacing: 0) {
-                if let message = store.lastErrorMessage {
-                    MenuBanner(message: message)
-                }
-                ScrollView {
-                    // Eager (not `LazyVStack`): the rows are variable-height, and `LazyVStack`
-                    // estimates offscreen row heights too tall on macOS — over-reserving space, so
-                    // empty gaps appear and disappear as scrolling forces re-measurement. Laying the
-                    // list out eagerly measures every row exactly (no estimation), so the geometry is
-                    // always right, and scrolling stays allocation-free (no row recycling). Kept
-                    // deliberately free of any ambient `.animation`/row `.transition`: a filter toggle
-                    // animates the diff via `withAnimation` at the chip (see MenuFilters).
-                    VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-                        content()
-                    }
-                    // A small inset so rows (and the PR disclosure chevron, which sits left of
-                    // its row) don't hug the popover edge — HoverRow adds its own inner padding.
-                    .padding(.horizontal, Theme.Spacing.sm)
-                    .padding(.vertical, Theme.Spacing.xs)
-                }
-            }
-        } else if storeIsEmpty, store.sessionExpired {
-            reconnectState
+        if storeIsEmpty, store.sessionExpired || store.reauthStatus != .idle {
+            ReconnectState(store: store, openSettings: openSettingsWindow)
         } else if storeIsEmpty, let message = store.lastErrorMessage {
             ErrorStateView(kind: .generic) { Task { await store.refresh() } }
                 .help(message)
         } else {
-            empty()
+            VStack(alignment: .leading, spacing: 0) {
+                StatusBanner(store: store, openSettings: openSettingsWindow)
+                if isEmpty {
+                    empty()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        // Eager (not `LazyVStack`): the rows are variable-height, and `LazyVStack`
+                        // estimates offscreen row heights too tall on macOS — over-reserving space,
+                        // so empty gaps appear and disappear as scrolling forces re-measurement.
+                        // Laying the list out eagerly measures every row exactly (no estimation), so
+                        // the geometry is always right, and scrolling stays allocation-free (no row
+                        // recycling). Kept deliberately free of any ambient `.animation`/row
+                        // `.transition`: a filter toggle animates the diff via `withAnimation` at the
+                        // chip (see MenuFilters).
+                        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                            content()
+                        }
+                        // A small inset so rows (and the PR disclosure chevron, which sits left of
+                        // its row) don't hug the popover edge — HoverRow adds its own inner padding.
+                        .padding(.horizontal, Theme.Spacing.sm)
+                        .padding(.vertical, Theme.Spacing.xs)
+                    }
+                }
+            }
         }
     }
 
@@ -418,40 +423,6 @@ struct MenuContentView: View {
 /// Filtering predicates and row builders, split into an extension to keep the primary view
 /// body within the type-length limit.
 extension MenuContentView {
-    // MARK: Reconnect (per-account 401 recovery)
-
-    /// The session-expired takeover. When the expired account can reconnect in place (OAuth + a
-    /// known client ID), offer a one-click device-flow "Reconnect <login>" that re-auths without
-    /// leaving the popover; otherwise (a PAT, or no stored client ID) fall back to opening
-    /// Settings. `reauthStatus` drives the intermediate states (user code, failure retry).
-    @ViewBuilder
-    private var reconnectState: some View {
-        switch store.reauthStatus {
-        case .idle:
-            if store.canReconnect, let login = store.expiredAccount?.login {
-                ErrorStateView(kind: .authExpired, retryTitle: "Reconnect \(login)") { reconnect() }
-            } else {
-                ErrorStateView(kind: .authExpired, retryTitle: "Open Settings") { openSettingsWindow() }
-            }
-        case .starting:
-            ErrorStateView(kind: .authExpired, messageOverride: "Starting reconnect…")
-        case let .awaitingAuthorization(code):
-            ErrorStateView(
-                kind: .authExpired,
-                messageOverride: "Enter code \(code) in the browser, then approve gbar to reconnect."
-            )
-        case let .failed(message):
-            ErrorStateView(kind: .authExpired, messageOverride: message, retryTitle: "Try again") { reconnect() }
-        }
-    }
-
-    /// Kick off an in-place device-flow reconnect for the expired account, opening the
-    /// verification URL via the environment's `openURL` (the store stays UI-framework-light and
-    /// just hands back the URL).
-    private func reconnect() {
-        Task { await store.reconnect { url in openURL(url) } }
-    }
-
     // MARK: Filtering
 
     /// Apply a per-item predicate to each section and drop the sections left empty, keeping the

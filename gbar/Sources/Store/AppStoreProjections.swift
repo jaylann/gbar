@@ -70,7 +70,11 @@ extension AppStore {
     func filteredSections(kind: SearchQuery.Section.Kind) -> [LoadedSection] {
         sections
             .filter { $0.kind == kind }
-            .map { LoadedSection(id: $0.id, title: $0.title, items: visible($0.items), kind: $0.kind) }
+            .map { section in
+                var scoped = section
+                scoped.items = visible(section.items)
+                return scoped
+            }
     }
 
     /// Total PR-section items (filtered) — the count shown on the PRs tab.

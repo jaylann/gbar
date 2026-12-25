@@ -13,6 +13,16 @@ struct LoginMismatch: Error {
 /// Pure and UI-free so it's unit-testable and reusable from both the Settings sign-in flow and
 /// the in-place 401 reconnect prompt.
 enum AuthErrorCopy {
+    /// Copy for an account whose token was rejected or is missing, wherever that turned up.
+    static let sessionExpired = "Session expired — reconnect in Settings."
+
+    /// Copy for a host that didn't answer, named because one of several accounts may be the only
+    /// one affected (an Enterprise host without the VPN).
+    static func unreachable(_ apiBaseURL: URL) -> String {
+        let host = AppConfig.webBaseURL(forAPI: apiBaseURL).host ?? "GitHub"
+        return "Couldn't reach \(host). Check your connection and try again."
+    }
+
     /// Best-effort friendly message for any error thrown along an auth path.
     static func message(for error: Error) -> String {
         switch error {
