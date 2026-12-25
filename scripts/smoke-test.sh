@@ -6,14 +6,42 @@
 # an LSUIElement MenuBarExtra agent, so "alive after N seconds" is the right liveness
 # signal; there's no window to assert on.
 #
-# Usage: scripts/smoke-test.sh [path/to/gbar.app]  (default: Derived Debug product)
+# Usage: scripts/smoke-test.sh [path/to/gbar.app | path/to/gbar.dmg]
+#        (default: Derived Debug product)
+#
+# A .dmg is mounted read-only and the app inside it is launched, so a release checks the
+# exact bundle people download. release.yml runs this file from its own commit against older
+# tags too, so it must not depend on anything else in the checkout.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-app="${1:-$root/Derived/Build/Products/Debug/gbar.app}"
-binary="$app/Contents/MacOS/gbar"
+target="${1:-$root/Derived/Build/Products/Debug/gbar.app}"
 grace_seconds=10
 
+pid=""
+mount=""
+cleanup() {
+    if [[ -n "$pid" ]]; then
+        # disown: bash would otherwise report our own kill as "Terminated" after a pass.
+        disown "$pid" 2>/dev/null || true
+        kill "$pid" 2>/dev/null || true
+    fi
+    if [[ -n "$mount" ]]; then
+        # The app may need a moment to exit and let go of the volume — retry forced.
+        hdiutil detach "$mount" -quiet || { sleep 2; hdiutil detach "$mount" -force -quiet || true; }
+    fi
+}
+trap cleanup EXIT
+
+app="$target"
+if [[ "$target" == *.dmg ]]; then
+    mountpoint="$(mktemp -d -t gbar-smoke-dmg)"
+    hdiutil attach "$target" -readonly -nobrowse -noautoopen -mountpoint "$mountpoint" >/dev/null
+    mount="$mountpoint"
+    app="$mount/gbar.app"
+fi
+
+binary="$app/Contents/MacOS/gbar"
 if [[ ! -x "$binary" ]]; then
     echo "::error::app binary not found at $binary — run 'just build' first" >&2
     exit 1
@@ -22,7 +50,6 @@ fi
 log="$(mktemp -t gbar-smoke)"
 "$binary" > "$log" 2>&1 &
 pid=$!
-trap 'kill "$pid" 2>/dev/null || true' EXIT
 
 for i in $(seq 1 "$grace_seconds"); do
     sleep 1
@@ -35,5 +62,4 @@ for i in $(seq 1 "$grace_seconds"); do
     fi
 done
 
-kill "$pid" 2>/dev/null || true
 echo "✓ smoke test passed — app alive after ${grace_seconds}s"

@@ -4,17 +4,28 @@ name: release
 #   1. Do your work on `stage`.
 #   2. Promote `stage` → `main` via a PR (that's the "release the stage branch" action).
 #   3. This workflow runs on push to `main`: it reads marketingVersion/buildNumber from
-#      Project.swift and, if tag v<version> doesn't exist yet, creates the tag + GitHub
-#      release, then builds a .dmg and uploads it to that release. Finally it fast-forwards
-#      `stage` from `main`.
+#      Project.swift and, if tag v<version> doesn't exist yet, pushes the tag, creates the
+#      GitHub release as a draft and back-merges `main` into `stage`.
+#   4. The dmg job builds, signs and notarizes the .dmg, launches the app inside it, uploads
+#      it, and only then publishes the release and points the Homebrew cask at it. Until then
+#      releases/latest keeps serving the previous version.
 #
 # Bump `marketingVersion` in Project.swift before promoting to cut a new release.
-# You can also trigger a build manually with "Run workflow".
+#
+# If the dmg job fails, the release stays a draft. Re-run the failed job, or run this workflow
+# by hand with that tag as input ("Run workflow"). That works for any existing tag: it rebuilds
+# the .dmg, replaces the uploaded one and publishes the release if it's still a draft. Without
+# a tag, a manual run does the same as a push to `main`.
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Rebuild the DMG of this existing tag, e.g. v0.6.0 (empty = release the version in Project.swift)"
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -32,9 +43,9 @@ jobs:
     env:
       HAS_BOT: ${{ secrets.RP_APP_KEY != '' }}
     outputs:
-      created: ${{ steps.check.outputs.exists == 'false' }}
-      tag: ${{ steps.version.outputs.tag }}
-      version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.resolve.outputs.build }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
     steps:
       # persist-credentials: false — checkout v6+ persists GITHUB_TOKEN in a config file
       # under $RUNNER_TEMP wired in via include.path, which `git config --unset-all` in the
@@ -46,47 +57,99 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Read version from Project.swift
-        id: version
+      # Decides what this run does, as two outputs:
+      #   create  tag the version in Project.swift and sync stage (only when the tag is new)
+      #   build   build and publish the .dmg (a new tag, or a rebuild asked for by hand)
+      # The tag input is free text: it reaches the script through env only, must look like a
+      # version tag, and isn't echoed back before that check (a line break in it could forge a
+      # workflow command).
+      - name: Resolve tag
+        id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          VERSION=$(grep -oE 'marketingVersion = "[^"]+"' Project.swift | head -1 | sed 's/.*"\(.*\)"/\1/')
-          BUILD=$(grep -oE 'buildNumber = "[^"]+"' Project.swift | head -1 | sed 's/.*"\(.*\)"/\1/')
-          if [[ -z "$VERSION" ]]; then echo "::error::no marketingVersion in Project.swift"; exit 1; fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
-          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          tag_exists() { git rev-parse --quiet --verify "refs/tags/$1" >/dev/null; }
 
-      - name: Check whether tag exists
-        id: check
-        run: |
-          if git rev-parse "${{ steps.version.outputs.tag }}" >/dev/null 2>&1; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "tag ${{ steps.version.outputs.tag }} already exists — skipping"
+          if [[ -n "$INPUT_TAG" ]]; then
+            if [[ ! "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::the tag input must look like v1.2.3"; exit 1
+            fi
+            if ! tag_exists "$INPUT_TAG"; then
+              echo "::error::tag $INPUT_TAG does not exist"; exit 1
+            fi
+            MANIFEST=$(git show "refs/tags/$INPUT_TAG:Project.swift")
           else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
+            MANIFEST=$(cat Project.swift)
           fi
 
-      - name: Create tag + release
-        if: steps.check.outputs.exists == 'false'
+          VERSION=$(grep -oE 'marketingVersion = "[^"]+"' <<< "$MANIFEST" | head -1 | sed 's/.*"\(.*\)"/\1/')
+          BUILD_NUMBER=$(grep -oE 'buildNumber = "[^"]+"' <<< "$MANIFEST" | head -1 | sed 's/.*"\(.*\)"/\1/')
+          if [[ -z "$VERSION" ]]; then echo "::error::no marketingVersion in Project.swift"; exit 1; fi
+          TAG="v${VERSION}"
+
+          if [[ -n "$INPUT_TAG" ]]; then
+            # The .dmg is named after marketingVersion, and the cask URL relies on that name.
+            if [[ "$TAG" != "$INPUT_TAG" ]]; then
+              echo "::error::Project.swift at $INPUT_TAG has marketingVersion $VERSION"; exit 1
+            fi
+            CREATE=false BUILD=true
+          elif tag_exists "$TAG"; then
+            CREATE=false BUILD=false
+            echo "tag $TAG already exists — skipping (run this workflow with that tag to rebuild its DMG)"
+          else
+            CREATE=true BUILD=true
+          fi
+
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "build_number=$BUILD_NUMBER"
+            echo "create=$CREATE"
+            echo "build=$BUILD"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create tag
+        if: steps.resolve.outputs.create == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+          BUILD_NUMBER: ${{ steps.resolve.outputs.build_number }}
         run: |
           git config user.email "release-bot@users.noreply.github.com"
           git config user.name "gbar release bot"
-          git tag -a "${{ steps.version.outputs.tag }}" \
-            -m "Release ${{ steps.version.outputs.tag }} (build ${{ steps.version.outputs.build }})"
+          git tag -a "$TAG" -m "Release $TAG (build $BUILD_NUMBER)"
           # checkout runs with persist-credentials: false (see above), so pushes authenticate
           # explicitly via a -c extraheader.
           AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
           git -c http."https://github.com/".extraheader="Authorization: Basic ${AUTH}" \
-            push origin "${{ steps.version.outputs.tag }}"
-          gh release create "${{ steps.version.outputs.tag }}" \
-            --title "${{ steps.version.outputs.tag }}" \
-            --target main \
-            --generate-notes
+            push origin "$TAG"
+
+      # A draft, because publishing makes it releases/latest at once, while the .dmg behind
+      # that link is still minutes away — or never comes if the dmg job fails. The dmg job
+      # publishes it after the upload.
+      - name: Create draft release
+        if: steps.resolve.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          # Look the tag up in the full list (drafts included) instead of `gh release view`:
+          # GitHub allows several drafts per tag, so a failed lookup must stop the run rather
+          # than count as "no release yet".
+          RELEASES=$(gh release list --limit 1000 --json tagName --jq '.[].tagName')
+          if grep -qxF "$TAG" <<< "$RELEASES"; then
+            echo "release $TAG already exists"
+          else
+            gh release create "$TAG" \
+              --title "$TAG" \
+              --target main \
+              --draft \
+              --verify-tag \
+              --generate-notes
+          fi
 
       - name: Mint release-bot token
-        if: steps.check.outputs.exists == 'false' && env.HAS_BOT == 'true'
+        if: steps.resolve.outputs.create == 'true' && env.HAS_BOT == 'true'
         id: bot-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
@@ -97,7 +160,7 @@ jobs:
       # sync failure must never fail the release (the DMG is the artifact that matters), so
       # this is continue-on-error and lives after the tag/release are already created.
       - name: Sync stage to main
-        if: steps.check.outputs.exists == 'false'
+        if: steps.resolve.outputs.create == 'true'
         continue-on-error: true
         env:
           PUSH_TOKEN: ${{ steps.bot-token.outputs.token || secrets.GITHUB_TOKEN }}
@@ -116,7 +179,7 @@ jobs:
 
   dmg:
     needs: tag
-    if: needs.tag.outputs.created == 'true'
+    if: needs.tag.outputs.build == 'true'
     # macos-26 ships Xcode 26, whose actool compiles the Icon Composer `.icon` bundle
     # (gbar/Resources/gbar.icon) into a real app icon. On macos-15 (Xcode 16.4) actool
     # doesn't understand `.icon` and copies it as a raw resource, so the app shipped
@@ -141,7 +204,7 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          ref: ${{ needs.tag.outputs.tag }}
+          ref: refs/tags/${{ needs.tag.outputs.tag }}
 
       - name: Install tools
         run: brew install tuist just
@@ -254,23 +317,63 @@ jobs:
           xcrun stapler staple "${{ steps.build.outputs.path }}"
           xcrun stapler validate "${{ steps.build.outputs.path }}"
 
+      # Launch the app from the finished .dmg: bad entitlements or a bad signature only show up
+      # when macOS starts the signed app (v0.2.2 shipped one that wouldn't launch). The script
+      # comes from this run's commit, not from the checked-out tag, whose version may be
+      # missing or too old to open a .dmg.
+      - name: Smoke-test the DMG
+        env:
+          DMG: ${{ steps.build.outputs.path }}
+        run: |
+          git fetch --depth 1 origin "$GITHUB_SHA"
+          git show "$GITHUB_SHA:scripts/smoke-test.sh" > "$RUNNER_TEMP/smoke-test.sh"
+          bash "$RUNNER_TEMP/smoke-test.sh" "$DMG"
+
       # Upload the versioned DMG plus a stable-named copy, so
       # releases/latest/download/gbar.dmg is a permanent direct-download URL
       # (the landing page's Download button points at it).
       - name: Upload DMG to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.tag.outputs.tag }}
+          DMG: ${{ steps.build.outputs.path }}
         run: |
-          cp "${{ steps.build.outputs.path }}" gbar.dmg
-          gh release upload "${{ needs.tag.outputs.tag }}" \
-            "${{ steps.build.outputs.path }}" gbar.dmg --clobber
+          cp "$DMG" gbar.dmg
+          gh release upload "$TAG" "$DMG" gbar.dmg --clobber
+
+      # The upload is done, so the release can go public. Rebuilding an old tag must not take
+      # releases/latest (or the cask below) back to an old version: GitHub marks whatever is
+      # published last as latest unless told otherwise. So compare with the versions that are
+      # published right now, not at the start of the run.
+      - name: Publish release
+        id: publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.tag.outputs.tag }}
+        run: |
+          PUBLISHED=$(gh release list --exclude-drafts --exclude-pre-releases --limit 1000 \
+            --json tagName --jq '.[].tagName')
+          NEWEST=$(printf '%s\n' "$PUBLISHED" "$TAG" | grep '^v[0-9]' | sort -V | tail -1)
+          if [[ "$TAG" == "$NEWEST" ]]; then LATEST=true; else LATEST=false; fi
+          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
+
+          IS_DRAFT=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+          if [[ "$IS_DRAFT" == "true" ]]; then
+            gh release edit "$TAG" --draft=false --latest="$LATEST"
+          else
+            echo "release $TAG is already public"
+          fi
+          if [[ "$LATEST" == "false" ]]; then
+            echo "$NEWEST is newer — latest release and Homebrew cask stay where they are"
+          fi
 
       # Regenerate the Homebrew cask in jaylann/homebrew-tap so `brew install --cask
-      # jaylann/tap/gbar` picks up the new version. Pushes as the lanfermann-release-bot
+      # jaylann/tap/gbar` picks up the new version. Comes after publishing, because the cask's
+      # URL doesn't resolve while the release is a draft. Pushes as the lanfermann-release-bot
       # GitHub App (must be installed on jaylann/homebrew-tap with Contents: read/write);
-      # skipped on forks without the app key.
+      # skipped on forks without the app key, and when a newer version is already out.
       - name: Mint tap token
-        if: env.HAS_TAP == 'true'
+        if: env.HAS_TAP == 'true' && steps.publish.outputs.latest == 'true'
         id: tap-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
@@ -280,7 +383,7 @@ jobs:
           repositories: homebrew-tap
 
       - name: Update Homebrew cask
-        if: env.HAS_TAP == 'true'
+        if: env.HAS_TAP == 'true' && steps.publish.outputs.latest == 'true'
         env:
           HOMEBREW_TAP_TOKEN: ${{ steps.tap-token.outputs.token }}
           VERSION: ${{ needs.tag.outputs.version }}

@@ -92,10 +92,9 @@ _ensure:
     fi
     # Format the working tree before building. Formatting happens here (and on
     # commit) — never per-Edit. swiftformat only touches files that change, so clean
-    # files keep their mtime and don't trigger needless recompiles.
-    if command -v swiftformat >/dev/null 2>&1; then
-        swiftformat . --quiet 2>/dev/null || true
-    fi
+    # files keep their mtime and don't trigger needless recompiles. Skipped when the pinned
+    # version isn't installed (CI's build jobs, a fresh clone).
+    ./scripts/pinned-tool.sh swiftformat . --quiet 2>/dev/null || true
 
 # ─── Build ──────────────────────────────────────────────────────────
 
@@ -176,18 +175,21 @@ test: _ensure
     exit $status
 
 # ─── Lint / format ──────────────────────────────────────────────────
+#
+# SwiftFormat + SwiftLint run at the versions pinned in .mise.toml, not at whatever comes
+# first in PATH — see scripts/pinned-tool.sh.
 
 lint:
-    swiftlint lint --strict --no-cache
+    ./scripts/pinned-tool.sh swiftlint lint --strict --no-cache
 
 lint-fix:
-    swiftlint lint --fix --no-cache
+    ./scripts/pinned-tool.sh swiftlint lint --fix --no-cache
 
 format:
-    swiftformat .
+    ./scripts/pinned-tool.sh swiftformat .
 
 format-check:
-    swiftformat --lint .
+    ./scripts/pinned-tool.sh swiftformat --lint .
 
 # Spellcheck source + docs (crate-ci/typos); auto-discovers _typos.toml. Same tool as CI.
 typos:

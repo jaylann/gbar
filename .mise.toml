@@ -1,6 +1,9 @@
 [tools]
 tuist = "4.195.11"
 swift = "6.0"
-# Spellcheck (crate-ci/typos) — `just check` runs it locally; CI installs tuist + typos
-# via mise (jdx/mise-action) so it runs exactly these pinned versions.
+# Everything `just check` runs, locally and in CI (via jdx/mise-action). The formatter and
+# linter are pinned because a new release changes which code counts as clean: bump them on
+# purpose, together with the reformatting they ask for.
+swiftformat = "0.61.1"
+swiftlint = "0.63.2"
 typos = "1.48.0"
