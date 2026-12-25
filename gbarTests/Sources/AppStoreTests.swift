@@ -236,13 +236,14 @@ final class AppStoreTests: XCTestCase {
         fake.defaultResult = SearchIssue.stubs(count: 2) // ids/numbers 0 and 1
         let store = try makeStore(api: fake)
         await store.refresh()
+        await store.awaitChecksHydration() // the hydrated head is what the merge gets pinned to
         let target = try XCTUnwrap(store.sections.first?.items.first) // id 0
 
         await store.merge(target, method: .squash)
 
         XCTAssertEqual(
             fake.recorder.merges,
-            [.init(repo: "octo/repo", number: target.issue.number, method: .squash)]
+            [.init(repo: "octo/repo", number: target.issue.number, method: .squash, sha: "abc1234def")]
         )
         XCTAssertNil(store.lastErrorMessage)
         // The merged PR is gone from every section; the other item remains.

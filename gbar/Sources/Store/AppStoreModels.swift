@@ -108,25 +108,26 @@ struct AccountLoad {
     let account: Account
     /// Section results keyed by `SearchQuery.Section.id`. A missing key means that query
     /// failed for this account (so the merged section can still show other accounts' rows).
-    var sections: [String: [SearchIssue]]
-    var notifications: [GitHubNotification]
+    var sections: [String: [SearchIssue]] = [:]
+    var notifications: [GitHubNotification] = []
     /// Whether the `/notifications` fetch succeeded this poll. The notification diff advances
     /// (and seeds) the inbox baseline only for accounts that loaded, so a transient inbox
     /// failure can't drop threads from the baseline and re-fire them as "new" on recovery.
-    var notificationsSucceeded: Bool
+    var notificationsSucceeded = false
+    /// When the `/notifications` fetch started — taken *before* the request goes out, so a thread
+    /// that arrives while it's in flight counts as newer (see `AppStore.inboxFetchedAt`).
+    var notificationsFetchedAt: Date?
+    /// GitHub refused the inbox outright (403): this token may not read notifications.
+    var inboxForbidden = false
     /// The `owner/name` slugs this account has starred. Best-effort like `notifications`; a
     /// failed fetch leaves the previous set in place (see `starredSucceeded`).
-    var starred: [String]
+    var starred: [String] = []
     /// Whether the `/user/starred` fetch succeeded this poll. A transient failure must not wipe
     /// the account's starred set (which would drop the star marks / Starred filter until the
     /// next good poll), so the merge keeps the prior set when this is false.
-    var starredSucceeded: Bool
-    var sessionExpired: Bool
-    var errorMessage: String?
-    /// When any request for this account hit a GitHub rate limit (from `Retry-After` /
-    /// `X-RateLimit-Reset`), the time access is expected back — the poll loop backs off to the
-    /// latest such time across accounts. nil when nothing was rate-limited this poll.
-    var rateLimitedUntil: Date?
+    var starredSucceeded = false
+    /// What went wrong along the way: an expired session, a rate limit, a message to show.
+    var failures = AppStore.LoadFailures()
 }
 
 /// State of an in-place re-authentication (device flow) kicked off from the 401 prompt for a

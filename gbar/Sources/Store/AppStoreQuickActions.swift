@@ -33,22 +33,28 @@ extension AppStore {
         }
     }
 
-    /// Merge a pull request with the chosen strategy via its own account's client. On success
-    /// the PR is removed from every section (it's no longer open); failures surface via
-    /// `lastErrorMessage`.
+    /// Merge a pull request with the chosen strategy via its own account's client. The merge is
+    /// pinned to the head commit of the last hydration — the one the row's CI state describes — so
+    /// a commit pushed since then is refused (409) instead of merged unseen. On success the PR is
+    /// removed from every section (it's no longer open); failures surface via `lastErrorMessage`.
     func merge(_ item: AccountItem, method: MergeMethod) async {
         guard let token = tokenForAccount(item.account) else { return }
         let api = makeAPI(item.account.apiBaseURL, token)
         let issue = item.issue
+        let ref = "\(issue.repositorySlug) #\(issue.number)"
+        let head = prHydrationMark[PRCheckKey(accountID: item.account.id, prID: issue.id)]?.head.sha
         do {
-            try await api.mergePullRequest(repo: issue.repositorySlug, number: issue.number, method: method)
+            try await api.mergePullRequest(repo: issue.repositorySlug, number: issue.number, method: method, sha: head)
             lastErrorMessage = nil
             removeItem(id: item.id)
         } catch {
+            let headMoved = (error as? GitHubClient.ClientError) == .http(409)
             handleActionError(
                 error,
                 verb: "merge",
-                fallback: "Failed to merge \(issue.repositorySlug) #\(issue.number).",
+                fallback: headMoved
+                    ? "\(ref) has new commits. Refresh and check them before you merge."
+                    : "Failed to merge \(ref).",
                 item: item
             )
         }

@@ -57,13 +57,16 @@ protocol GitHubAPI: Sendable {
     func repository(repo: String) async throws -> RepositoryInfo
     /// Submit an approving review on a pull request, with an optional review body.
     func approvePullRequest(repo: String, number: Int, body: String?) async throws
-    /// Merge a pull request using the given strategy.
-    func mergePullRequest(repo: String, number: Int, method: MergeMethod) async throws
+    /// Merge a pull request using the given strategy. `sha` is the head commit the user was shown:
+    /// GitHub refuses the merge (409) when the PR's head has moved past it. `nil` merges whatever
+    /// the head is.
+    func mergePullRequest(repo: String, number: Int, method: MergeMethod, sha: String?) async throws
     /// Mark a notification thread as read.
     func markNotificationRead(threadID: String) async throws
-    /// Mark every notification for the authenticated user as read (`PUT /notifications`).
-    func markAllNotificationsRead() async throws
-    /// Fetch the signed-in user's notifications.
+    /// Mark the authenticated user's notifications as read (`PUT /notifications`), except threads
+    /// updated after `lastReadAt` — those arrived since the inbox was fetched and are still unseen.
+    func markAllNotificationsRead(lastReadAt: Date) async throws
+    /// Fetch the signed-in user's unread notifications. Paginated internally, up to a page cap.
     func notifications() async throws -> [GitHubNotification]
     /// Fetch the check runs for a commit (`owner/name` slug + git ref/SHA).
     func checkRuns(repo: String, ref: String) async throws -> [CheckRun]
@@ -82,10 +85,10 @@ struct GitHubClient: GitHubAPI {
     enum ClientError: Error, Equatable {
         case http(Int)
         case badURL
-        /// GitHub reported a primary/secondary rate limit (403/429 with a rate-limit header).
-        /// `until` is when access is expected back, from `Retry-After` or `X-RateLimit-Reset`
-        /// (nil when GitHub sent neither). The poll loop backs off to this time instead of
-        /// hammering the same cadence into a longer lockout.
+        /// GitHub reported a primary/secondary rate limit (any 429, or a 403 that says so — a plain
+        /// 403 is a refusal and stays `.http(403)`). `until` is when access is expected back, nil
+        /// when GitHub didn't say (see `rateLimitReset`). The poll loop backs off to this time
+        /// instead of hammering the same cadence into a longer lockout.
         case rateLimited(until: Date?)
         /// A GraphQL response carried a top-level `errors` array with no usable `data` (a malformed
         /// query, a revoked scope, or a GHE version missing a requested field). The batch caller
@@ -222,11 +225,13 @@ struct GitHubClient: GitHubAPI {
         _ = try await execute(request)
     }
 
-    func mergePullRequest(repo: String, number: Int, method: MergeMethod) async throws {
+    func mergePullRequest(repo: String, number: Int, method: MergeMethod, sha: String?) async throws {
+        var payload = ["merge_method": method.rawValue]
+        if let sha { payload["sha"] = sha }
         let request = try makeRequest(
             path: "repos/\(repo)/pulls/\(number)/merge",
             method: "PUT",
-            body: ["merge_method": method.rawValue]
+            body: payload
         )
         _ = try await execute(request)
     }
@@ -236,15 +241,41 @@ struct GitHubClient: GitHubAPI {
         _ = try await execute(request)
     }
 
-    func markAllNotificationsRead() async throws {
-        let request = try makeRequest(path: "notifications", method: "PUT")
+    func markAllNotificationsRead(lastReadAt: Date) async throws {
+        let request = try makeRequest(
+            path: "notifications",
+            method: "PUT",
+            body: ["last_read_at": Self.isoPlain.format(lastReadAt)]
+        )
         _ = try await execute(request)
     }
 
+    /// Max pages of the inbox to walk, at GitHub's largest page size for this endpoint. Older
+    /// threads than that aren't listed; "Mark all read" still covers them.
+    static let notificationsPageCap = 4
+    static let notificationsPerPage = 50
+
     func notifications() async throws -> [GitHubNotification] {
-        let request = try makeRequest(path: "notifications")
-        let data = try await execute(request)
-        return try Self.decoder.decode([GitHubNotification].self, from: data)
+        var threads: [GitHubNotification] = []
+        // A thread arriving between two requests shifts the rest down a page, so one can come back
+        // twice. The id is the row's identity, so keep the first only.
+        var seen = Set<String>()
+        for page in 1...Self.notificationsPageCap {
+            let request = try makeRequest(
+                path: "notifications",
+                queryItems: [
+                    URLQueryItem(name: "per_page", value: String(Self.notificationsPerPage)),
+                    URLQueryItem(name: "page", value: String(page)),
+                ]
+            )
+            let (data, response) = try await executeWithResponse(request)
+            let batch = try Self.decoder.decode([GitHubNotification].self, from: data)
+            threads.append(contentsOf: batch.filter { seen.insert($0.id).inserted })
+            guard Self.hasNextPage(response) else { return threads }
+        }
+        let cap = Self.notificationsPageCap * Self.notificationsPerPage
+        Log.network.info("inbox truncated at \(cap, privacy: .public) threads")
+        return threads
     }
 
     func checkRuns(repo: String, ref: String) async throws -> [CheckRun] {
@@ -427,23 +458,31 @@ struct GitHubClient: GitHubAPI {
             }
             return (data, http)
         }
-        // A 403/429 carrying a rate-limit signal is distinct from a plain auth/permission failure:
-        // surface it as `.rateLimited` so the store backs off instead of re-polling into GitHub's
-        // secondary limit.
-        if http.statusCode == 403 || http.statusCode == 429 {
-            let remaining = http.value(forHTTPHeaderField: "X-RateLimit-Remaining")
-            // A secondary/abuse-limit 403 often carries neither `Remaining: 0` nor `Retry-After` —
-            // only an `X-RateLimit-Reset` and/or a "secondary rate limit"/"abuse" body. Treat those
-            // as rate limits too, or the store never backs off and keeps tripping the same limit.
-            if remaining == "0"
-                || http.value(forHTTPHeaderField: "Retry-After") != nil
-                || http.value(forHTTPHeaderField: "X-RateLimit-Reset") != nil
-                || Self.bodyMentionsRateLimit(data)
-            {
-                throw ClientError.rateLimited(until: Self.rateLimitReset(from: http))
-            }
+        // A rate limit is distinct from a plain auth/permission failure: surface it as
+        // `.rateLimited` so the store backs off instead of re-polling into GitHub's secondary limit.
+        if Self.isRateLimit(http, body: data) {
+            throw ClientError.rateLimited(until: Self.rateLimitReset(from: http))
         }
         throw ClientError.http(http.statusCode)
+    }
+
+    /// Whether a failed response is a rate limit. A 429 always is. A 403 is one only when it says
+    /// so: spent budget, `Retry-After`, or the body text of a secondary limit, which can come with
+    /// neither header. `X-RateLimit-Reset` alone is no signal — GitHub sends it on every response,
+    /// permission refusals included, and one refused endpoint would then stall all polling.
+    private static func isRateLimit(_ http: HTTPURLResponse, body: Data) -> Bool {
+        switch http.statusCode {
+        case 429: true
+        case 403:
+            isBudgetSpent(http)
+                || http.value(forHTTPHeaderField: "Retry-After") != nil
+                || bodyMentionsRateLimit(body)
+        default: false
+        }
+    }
+
+    private static func isBudgetSpent(_ http: HTTPURLResponse) -> Bool {
+        http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0"
     }
 
     /// Whether a 403 body reads as a secondary/abuse rate limit rather than a permission failure.
@@ -452,16 +491,18 @@ struct GitHubClient: GitHubAPI {
         return body.contains("secondary rate limit") || body.contains("abuse")
     }
 
-    /// When GitHub says access resumes, from `Retry-After` (relative seconds) or the absolute
-    /// `X-RateLimit-Reset` epoch; nil when neither header is present (the store then applies its
-    /// own ~60s default back-off).
+    /// When GitHub says access resumes: the `X-RateLimit-Reset` epoch once the budget is spent,
+    /// otherwise `Retry-After` (relative seconds). With budget left the epoch only says when the
+    /// hourly budget refills, which has nothing to do with this limit. nil when GitHub didn't say
+    /// (the store then applies its own ~60s default back-off).
     private static func rateLimitReset(from http: HTTPURLResponse) -> Date? {
-        if let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init) {
-            return Date().addingTimeInterval(retryAfter)
-        }
-        if let reset = http.value(forHTTPHeaderField: "X-RateLimit-Reset").flatMap(Double.init) {
+        if isBudgetSpent(http),
+           let reset = http.value(forHTTPHeaderField: "X-RateLimit-Reset").flatMap(Double.init)
+        {
             return Date(timeIntervalSince1970: reset)
         }
-        return nil
+        return http.value(forHTTPHeaderField: "Retry-After")
+            .flatMap(Double.init)
+            .map { Date().addingTimeInterval($0) }
     }
 }

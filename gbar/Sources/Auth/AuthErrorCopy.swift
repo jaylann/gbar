@@ -1,5 +1,12 @@
 import Foundation
 
+/// A reconnect came back with somebody else's token: the browser was signed in to GitHub as
+/// `actual` while the account being reconnected is `expected`.
+struct LoginMismatch: Error {
+    let expected: String
+    let actual: String
+}
+
 /// Maps low-level auth failures (`DeviceFlowClient.DeviceFlowError`, `GitHubClient.ClientError`,
 /// transport errors) to a single friendly, actionable line for the sign-in / reconnect UI.
 ///
@@ -13,6 +20,9 @@ enum AuthErrorCopy {
             message(forDeviceFlow: flow)
         case let client as GitHubClient.ClientError:
             message(forClient: client)
+        case let mismatch as LoginMismatch:
+            "You signed in as \(mismatch.actual), but this account is \(mismatch.expected). "
+                + "Switch accounts on GitHub, then try again."
         case is URLError:
             "Couldn't reach GitHub. Check your connection and try again."
         default:

@@ -15,11 +15,13 @@ final class CallRecorder: @unchecked Sendable {
         let repo: String
         let number: Int
         let method: MergeMethod
+        /// The head commit the merge was pinned to, if any.
+        var sha: String?
     }
 
     private let lock = NSLock()
     private var _markedThreadIDs: [String] = []
-    private var _markAllCount = 0
+    private var _markAllDates: [Date] = []
     private var _approvals: [Approve] = []
     private var _merges: [Merge] = []
     private var _searchCount = 0
@@ -60,7 +62,12 @@ final class CallRecorder: @unchecked Sendable {
 
     /// Number of `markAllNotificationsRead` (bulk) calls received.
     var markAllCount: Int {
-        lock.withLock { _markAllCount }
+        lock.withLock { _markAllDates.count }
+    }
+
+    /// The `lastReadAt` each `markAllNotificationsRead` call carried, in call order.
+    var markAllDates: [Date] {
+        lock.withLock { _markAllDates }
     }
 
     var approvals: [Approve] {
@@ -84,16 +91,16 @@ final class CallRecorder: @unchecked Sendable {
         lock.withLock { _markedThreadIDs.append(threadID) }
     }
 
-    func recordMarkAll() {
-        lock.withLock { _markAllCount += 1 }
+    func recordMarkAll(lastReadAt: Date) {
+        lock.withLock { _markAllDates.append(lastReadAt) }
     }
 
     func recordApprove(repo: String, number: Int, body: String?) {
         lock.withLock { _approvals.append(Approve(repo: repo, number: number, body: body)) }
     }
 
-    func recordMerge(repo: String, number: Int, method: MergeMethod) {
-        lock.withLock { _merges.append(Merge(repo: repo, number: number, method: method)) }
+    func recordMerge(_ merge: Merge) {
+        lock.withLock { _merges.append(merge) }
     }
 
     /// Seed a sequence of PR details drained one-per-call by `pullRequest`, so a test can model
@@ -234,8 +241,8 @@ struct FakeGitHubAPI: GitHubAPI {
     }
 
     /// Records the merge, then throws `error` if one is injected so error paths are testable.
-    func mergePullRequest(repo: String, number: Int, method: MergeMethod) async throws {
-        recorder.recordMerge(repo: repo, number: number, method: method)
+    func mergePullRequest(repo: String, number: Int, method: MergeMethod, sha: String?) async throws {
+        recorder.recordMerge(.init(repo: repo, number: number, method: method, sha: sha))
         if let error { throw error }
         if let actionError { throw actionError }
     }
@@ -249,8 +256,8 @@ struct FakeGitHubAPI: GitHubAPI {
 
     /// Records the bulk mark-all call, then throws `error`/`actionError` if injected so the
     /// store's failure path (items retained, error surfaced) is testable.
-    func markAllNotificationsRead() async throws {
-        recorder.recordMarkAll()
+    func markAllNotificationsRead(lastReadAt: Date) async throws {
+        recorder.recordMarkAll(lastReadAt: lastReadAt)
         if let error { throw error }
         if let actionError { throw actionError }
     }
@@ -373,7 +380,7 @@ actor GatedGitHubAPI: GitHubAPI {
         throw Unstubbed.notImplemented
     }
 
-    func mergePullRequest(repo _: String, number _: Int, method _: MergeMethod) async throws {
+    func mergePullRequest(repo _: String, number _: Int, method _: MergeMethod, sha _: String?) async throws {
         throw Unstubbed.notImplemented
     }
 
@@ -381,7 +388,7 @@ actor GatedGitHubAPI: GitHubAPI {
         throw Unstubbed.notImplemented
     }
 
-    func markAllNotificationsRead() async throws {
+    func markAllNotificationsRead(lastReadAt _: Date) async throws {
         throw Unstubbed.notImplemented
     }
 

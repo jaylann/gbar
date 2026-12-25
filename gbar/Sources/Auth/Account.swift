@@ -19,9 +19,20 @@ struct Account: Codable, Identifiable, Hashable {
     let kind: Credential.Kind
     /// Per-account API base — lets one account point at github.com and another at Enterprise.
     let apiBaseURL: URL
+    /// The (public) OAuth App client ID this account signed in with, so a reconnect runs against
+    /// the same app: accounts on different hosts use different ones. `nil` for a token account and
+    /// for accounts saved before this was recorded; those fall back to `AppStore.oauthClientID`.
+    var oauthClientID: String?
 
     var id: String {
         login
+    }
+
+    /// Whether `other` is this same user on the same host. Compare with this, not `id`, before
+    /// handing one account's token or rows to another value: re-adding a login on a different host
+    /// keeps the id.
+    func isSameIdentity(as other: Self) -> Bool {
+        id == other.id && apiBaseURL == other.apiBaseURL
     }
 
     /// Keychain account key for this account's token, namespaced off the legacy single-token

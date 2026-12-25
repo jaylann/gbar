@@ -12,47 +12,48 @@ extension AppStore {
         queries: [SearchQuery.Section]
     ) async
     -> AccountLoad {
-        var sections: [String: [SearchIssue]] = [:]
-        var failures = LoadFailures()
+        var load = AccountLoad(account: account)
         for section in queries where section.isRunnable {
             do {
-                sections[section.id] = try await api.searchIssues(section.query)
+                load.sections[section.id] = try await api.searchIssues(section.query)
             } catch {
-                failures.classify(error, fallback: "Failed to load \(section.title).")
+                load.failures.classify(error, fallback: "Failed to load \(section.title).")
                 logFailure("search", account: account, error: error)
             }
         }
-        var notifications: [GitHubNotification] = []
-        var notificationsSucceeded = false
+        await loadInbox(into: &load, using: api)
+        await loadStarred(into: &load, using: api)
+        return load
+    }
+
+    private nonisolated static func loadInbox(into load: inout AccountLoad, using api: GitHubAPI) async {
+        let startedAt = Date()
         do {
-            notifications = try await api.notifications()
-            notificationsSucceeded = true
+            load.notifications = try await api.notifications()
+            load.notificationsSucceeded = true
+            load.notificationsFetchedAt = startedAt
         } catch {
-            failures.classify(error, fallback: nil)
-            logFailure("notifications", account: account, error: error)
+            logFailure("notifications", account: load.account, error: error)
+            if case .http(403) = error as? GitHubClient.ClientError {
+                // Not a failed refresh: this token can't read notifications and won't on the next
+                // poll either. The Inbox tab says so; everything else about the account works.
+                load.inboxForbidden = true
+            } else {
+                load.failures.classify(error, fallback: nil)
+            }
         }
-        // Starred is a decorative cross-tab signal — a failure here must never surface an error
-        // message (it's not a section the user asked for), only note auth/rate-limit and skip the set.
-        var starred: [String] = []
-        var starredSucceeded = false
+    }
+
+    /// Starred is a decorative cross-tab signal — a failure here must never surface an error
+    /// message (it's not a section the user asked for), only note auth/rate-limit and skip the set.
+    private nonisolated static func loadStarred(into load: inout AccountLoad, using api: GitHubAPI) async {
         do {
-            starred = try await api.starredRepos()
-            starredSucceeded = true
+            load.starred = try await api.starredRepos()
+            load.starredSucceeded = true
         } catch {
-            failures.noteDecorative(error)
-            logFailure("starred", account: account, error: error)
+            load.failures.noteDecorative(error)
+            logFailure("starred", account: load.account, error: error)
         }
-        return AccountLoad(
-            account: account,
-            sections: sections,
-            notifications: notifications,
-            notificationsSucceeded: notificationsSucceeded,
-            starred: starred,
-            starredSucceeded: starredSucceeded,
-            sessionExpired: failures.sessionExpired,
-            errorMessage: failures.message,
-            rateLimitedUntil: failures.rateLimitedUntil
-        )
     }
 
     /// Accumulates the failure signals from one account's load — expired session, a friendly
@@ -60,6 +61,8 @@ extension AppStore {
     struct LoadFailures {
         var sessionExpired = false
         var message: String?
+        /// When access is expected back after a rate limit. The poll loop backs off to the latest
+        /// such time across accounts. nil when nothing was rate-limited this poll.
         var rateLimitedUntil: Date?
 
         /// Fold one failure in: a 401 flags the expired session; a rate limit records the reset;

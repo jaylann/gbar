@@ -24,6 +24,16 @@ final class AppStore {
         didSet { recomputeNotificationProjection() }
     }
 
+    /// Accounts whose token GitHub refuses to show an inbox for (403): a fine-grained token, or a
+    /// classic one without the `notifications` scope. Everything else works for them, so this is
+    /// not an error — the Inbox tab explains it (see `inaccessibleInboxAccounts`).
+    var inboxInaccessibleAccounts: Set<Account.ID> = []
+
+    /// When each account's last successful inbox fetch *started*. "Mark all read" sends it along so
+    /// GitHub leaves threads alone that arrived after what the user is looking at.
+    @ObservationIgnored
+    var inboxFetchedAt: [Account.ID: Date] = [:]
+
     /// Cached account-filtered projections the menu renders from — the PRs/Issues tab sections and
     /// the visible notification inbox. Recomputed by the `recompute*` helpers in `AppStoreProjections`
     /// only when `sections`, `notifications`, or `accountFilter` change, so a view body pass (e.g.
@@ -551,6 +561,7 @@ extension AppStore {
 
         sections = mergeSections(loadsByAccount, queries: queries)
         notifications = mergeNotifications(loadsByAccount)
+        mergeInboxAccess(loadsByAccount)
         mergeStarred(loadsByAccount)
         applyErrorState(from: loadsByAccount)
 
@@ -575,50 +586,22 @@ extension AppStore {
         }
     }
 
-    /// Merge each query's per-account results into one section, preserving section order
-    /// (savedQueries) and account order (accounts). A section is included only if at least one
-    /// account returned it, mirroring the single-account behaviour of skipping a failed query.
-    private func mergeSections(
-        _ loads: [Account.ID: AccountLoad],
-        queries: [SearchQuery.Section]
-    )
-    -> [LoadedSection] {
-        var merged: [LoadedSection] = []
-        for query in queries where query.isRunnable {
-            let anyReturned = accounts.contains { loads[$0.id]?.sections[query.id] != nil }
-            guard anyReturned else { continue }
-            var items: [AccountItem] = []
-            for account in accounts {
-                let issues = loads[account.id]?.sections[query.id] ?? []
-                items.append(contentsOf: issues.map { AccountItem(account: account, issue: $0) })
-            }
-            merged.append(LoadedSection(id: query.id, title: query.title, items: items, kind: query.resolvedKind))
-        }
-        return merged
-    }
-
-    private func mergeNotifications(_ loads: [Account.ID: AccountLoad]) -> [AccountNotification] {
-        accounts.flatMap { account in
-            (loads[account.id]?.notifications ?? [])
-                .map { AccountNotification(account: account, notification: $0) }
-        }
-    }
-
     /// Any 401 surfaces the reconnect prompt; otherwise the first non-auth error message wins.
     /// Records which account expired (first in account order) so the prompt can offer a
     /// per-account "Reconnect <login>" rather than a global sign-in.
     private func applyErrorState(from loads: [Account.ID: AccountLoad]) {
-        let expired = accounts.first { loads[$0.id]?.sessionExpired == true }
+        let failures = accounts.compactMap { loads[$0.id]?.failures }
+        let expired = accounts.first { loads[$0.id]?.failures.sessionExpired == true }
         sessionExpired = expired != nil
         expiredAccountID = expired?.id
         // Back off to the latest reset any account reported (nil clears a prior limit).
-        rateLimitedUntil = loads.values.compactMap(\.rateLimitedUntil).max()
+        rateLimitedUntil = failures.compactMap(\.rateLimitedUntil).max()
         if expired != nil {
             lastErrorMessage = "Session expired — reconnect in Settings."
         } else if let until = rateLimitedUntil {
             lastErrorMessage = AuthErrorCopy.rateLimitMessage(until: until)
         } else {
-            lastErrorMessage = loads.values.compactMap(\.errorMessage).first
+            lastErrorMessage = failures.compactMap(\.message).first
         }
     }
 
@@ -678,10 +661,17 @@ extension AppStore {
 extension AppStore {
     /// Validate a token against `currentUser()`, then connect it as an account. Throws on an
     /// invalid token (so the caller can show an inline error) and leaves state untouched.
-    func addAccount(token: String, kind: Credential.Kind, apiBaseURL: URL) async throws {
+    /// `oauthClientID` is the OAuth app the token came from; nil for a pasted token.
+    func addAccount(
+        token: String,
+        kind: Credential.Kind,
+        apiBaseURL: URL,
+        oauthClientID: String? = nil
+    ) async throws {
         let api = makeAPI(apiBaseURL, token)
         let user = try await api.currentUser()
-        let account = Account(login: user.login, avatarURL: user.avatarURL, kind: kind, apiBaseURL: apiBaseURL)
+        var account = Account(login: user.login, avatarURL: user.avatarURL, kind: kind, apiBaseURL: apiBaseURL)
+        account.oauthClientID = oauthClientID
         try storeToken(token, account.keychainKey)
         // Re-adding an existing login (e.g. reconnect) replaces the stale metadata in place.
         accounts.removeAll { $0.id == account.id }
@@ -701,6 +691,13 @@ extension AppStore {
         // account's data unloaded until the next poll (or never, with polling off). Supersede it so
         // the new account loads now — mirroring `reconnect` (#10).
         await refresh(force: true)
+    }
+
+    /// Remember the OAuth app an account signs in with, once a reconnect has proved that it works.
+    func recordOAuthClientID(_ clientID: String, for id: Account.ID) {
+        guard let index = accounts.firstIndex(where: { $0.id == id }) else { return }
+        accounts[index].oauthClientID = clientID
+        persistAccounts()
     }
 
     /// Remove one account: drop its token, metadata, and all of its merged data. If it was the

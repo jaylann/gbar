@@ -61,11 +61,42 @@ final class GitHubClientWritePathTests: XCTestCase {
         }
 
         let client = try makeClient()
-        try await client.mergePullRequest(repo: "octo/repo", number: 7, method: .squash)
+        try await client.mergePullRequest(repo: "octo/repo", number: 7, method: .squash, sha: nil)
 
         XCTAssertEqual(box.method, "PUT")
         XCTAssertEqual(box.path, "/repos/octo/repo/pulls/7/merge")
         XCTAssertEqual(box.jsonBody, ["merge_method": "squash"])
+    }
+
+    /// A known head is sent along, so GitHub refuses to merge a commit the user hasn't seen.
+    func testMergePullRequestPinsKnownHead() async throws {
+        let box = RequestBox()
+        MockURLProtocol.handler = { request in
+            box.capture(request)
+            return try Self.emptyOK(request)
+        }
+
+        let client = try makeClient()
+        try await client.mergePullRequest(repo: "octo/repo", number: 7, method: .merge, sha: "deadbeef")
+
+        XCTAssertEqual(box.jsonBody, ["merge_method": "merge", "sha": "deadbeef"])
+    }
+
+    /// Without `last_read_at` GitHub marks everything read, including threads that arrived after
+    /// the inbox was fetched.
+    func testMarkAllReadSendsLastReadAt() async throws {
+        let box = RequestBox()
+        MockURLProtocol.handler = { request in
+            box.capture(request)
+            return try Self.emptyOK(request)
+        }
+
+        let client = try makeClient()
+        try await client.markAllNotificationsRead(lastReadAt: Date(timeIntervalSince1970: 1_767_225_600.9))
+
+        XCTAssertEqual(box.method, "PUT")
+        // Whole seconds, rounded down: rounding up could cover a thread nobody has seen.
+        XCTAssertEqual(box.jsonBody, ["last_read_at": "2026-01-01T00:00:00Z"])
     }
 
     func testMarkNotificationReadPatchesThreadPathWithoutBody() async throws {
@@ -118,7 +149,7 @@ final class GitHubClientWritePathTests: XCTestCase {
 
         let client = try makeClient()
         do {
-            try await client.mergePullRequest(repo: "octo/repo", number: 7, method: .merge)
+            try await client.mergePullRequest(repo: "octo/repo", number: 7, method: .merge, sha: nil)
             XCTFail("Expected mergePullRequest to throw")
         } catch let error as GitHubClient.ClientError {
             XCTAssertEqual(error, .http(405))

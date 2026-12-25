@@ -17,18 +17,21 @@ extension AppStore {
 
     /// Mark the whole (account-scoped) inbox read via the bulk endpoint. Respects the active
     /// account filter; ignores the transient reason/search filters (the UI hides this action
-    /// while either is active). Pessimistic: drop an account's notifications only after its
-    /// PUT succeeds. Baselines self-heal on the next poll, so no explicit baseline reset needed.
+    /// while either is active). Covers everything up to the last inbox fetch, older threads beyond
+    /// the page cap included; what arrived since then was never shown and stays unread. Pessimistic:
+    /// drop an account's notifications only after its PUT succeeds. Baselines self-heal on the next
+    /// poll, so no explicit baseline reset needed.
     func markAllRead() async {
         let scoped = accountFilter == nil ? accounts : accounts.filter { $0.id == accountFilter }
         var failed = false
         var expired = false
         for account in scoped {
             guard notifications.contains(where: { $0.account.id == account.id && $0.notification.unread }),
+                  let fetchedAt = inboxFetchedAt[account.id],
                   let token = tokenForAccount(account) else { continue }
             let api = makeAPI(account.apiBaseURL, token)
             do {
-                try await api.markAllNotificationsRead()
+                try await api.markAllNotificationsRead(lastReadAt: fetchedAt)
                 dropNotifications(forAccount: account.id)
             } catch {
                 // A 401 means this account's token is dead — flag it for reconnect, matching the
@@ -214,6 +217,8 @@ extension AppStore {
 
     /// Wipe every notification baseline — used on sign-out so the next sign-in re-seeds silently.
     func resetNotificationBaselines() {
+        inboxFetchedAt = [:]
+        inboxInaccessibleAccounts = []
         seenSectionItemKeys = []
         seededSectionKeys = []
         lastUnreadInboxKeys = []
@@ -226,6 +231,8 @@ extension AppStore {
     /// re-seeds silently and the sets don't leak.
     func pruneNotificationBaselines(accountID: Account.ID) {
         let prefix = accountID + "\n"
+        inboxFetchedAt[accountID] = nil
+        inboxInaccessibleAccounts.remove(accountID)
         seenSectionItemKeys = seenSectionItemKeys.filter { !$0.hasPrefix(prefix) }
         seededSectionKeys = seededSectionKeys.filter { !$0.hasPrefix(prefix) }
         lastUnreadInboxKeys = lastUnreadInboxKeys.filter { !$0.hasPrefix(prefix) }

@@ -340,12 +340,24 @@ struct MenuContentView: View {
                 && inboxReason.matches($0.notification.reason)
                 && (!starredOnly || store.isStarred($0))
         }
-        return tabScaffold(isEmpty: items.isEmpty) {
-            emptyState(caughtUpTitle: "Inbox zero", caughtUpMessage: "Nothing unread right now.")
-        } content: {
-            ForEach(items) { notification in
-                notificationRow(notification)
+        return VStack(spacing: 0) {
+            if let message = store.inboxAccessMessage, !store.isInboxInaccessible {
+                MenuBanner(message: message)
             }
+            tabScaffold(isEmpty: items.isEmpty) {
+                if let message = store.inboxAccessMessage, store.isInboxInaccessible {
+                    EmptyStateView(title: "No inbox access", message: message, actionTitle: "Open Settings…") {
+                        openSettingsWindow()
+                    }
+                } else {
+                    emptyState(caughtUpTitle: "Inbox zero", caughtUpMessage: "Nothing unread right now.")
+                }
+            } content: {
+                ForEach(items) { notification in
+                    notificationRow(notification)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -363,7 +375,7 @@ struct MenuContentView: View {
         if !isEmpty {
             VStack(alignment: .leading, spacing: 0) {
                 if let message = store.lastErrorMessage {
-                    errorBanner(message)
+                    MenuBanner(message: message)
                 }
                 ScrollView {
                     // Eager (not `LazyVStack`): the rows are variable-height, and `LazyVStack`
@@ -400,19 +412,6 @@ struct MenuContentView: View {
         } else {
             EmptyStateView(intent: .caughtUp, title: caughtUpTitle, message: caughtUpMessage)
         }
-    }
-
-    private func errorBanner(_ message: String) -> some View {
-        HStack(spacing: Theme.Spacing.xs) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(Theme.Palette.pending)
-            Text(message)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        .font(Theme.Typography.caption)
-        .padding(.horizontal, Theme.Spacing.md)
-        .padding(.vertical, Theme.Spacing.xs)
     }
 }
 

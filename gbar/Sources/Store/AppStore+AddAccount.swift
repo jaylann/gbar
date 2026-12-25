@@ -22,6 +22,6 @@ extension AppStore {
         // same http(s) allowlist as every other host URL before opening it.
         if let url = WebLink.parse(code.verificationUri) { openURL(url) }
         let token = try await client.pollForToken(code)
-        try await addAccount(token: token, kind: .oauth, apiBaseURL: apiBaseURL)
+        try await addAccount(token: token, kind: .oauth, apiBaseURL: apiBaseURL, oauthClientID: clientID)
     }
 }

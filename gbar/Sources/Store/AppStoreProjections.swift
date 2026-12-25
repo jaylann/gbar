@@ -88,6 +88,26 @@ extension AppStore {
         visibleNotifications.filter(\.notification.unread).count
     }
 
+    /// Accounts in the active filter whose token may not read the inbox, in account order.
+    var inaccessibleInboxAccounts: [Account] {
+        accounts.filter { inboxInaccessibleAccounts.contains($0.id) && (accountFilter ?? $0.id) == $0.id }
+    }
+
+    /// None of the inboxes in the active filter can be read, so the Inbox tab has nothing to show.
+    var isInboxInaccessible: Bool {
+        let inView = accountFilter == nil ? accounts.count : 1
+        return !accounts.isEmpty && inaccessibleInboxAccounts.count == inView
+    }
+
+    /// Says whose inbox is missing and how to get it back, so it doesn't pass for an empty one.
+    /// nil while every inbox in the active filter can be read.
+    var inboxAccessMessage: String? {
+        let logins = inaccessibleInboxAccounts.map(\.login)
+        guard !logins.isEmpty else { return nil }
+        let subject = accounts.count == 1 ? "This token" : "The token for \(logins.joined(separator: " and "))"
+        return "\(subject) can't read notifications. Use a classic token with the notifications scope."
+    }
+
     /// Whether the repo an item sits on is starred by that item's account (case-insensitive).
     func isStarred(_ item: AccountItem) -> Bool {
         starredByAccount[item.account.id]?.contains(item.issue.repositorySlug.lowercased()) ?? false

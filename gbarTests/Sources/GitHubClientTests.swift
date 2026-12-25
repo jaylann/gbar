@@ -522,20 +522,19 @@ final class GitHubClientTests: XCTestCase {
         }
     }
 
-    /// A permissions 403 (SSO/scope) with no rate-limit signal stays `.http(403)` — it is not a
-    /// rate limit and must not trigger a backoff.
-    func testForbiddenWithoutRateLimitHeadersStaysHTTP403() async throws {
+    /// A permissions 403 (SSO/scope) stays `.http(403)` — it is not a rate limit and must not
+    /// trigger a backoff. GitHub sends the budget headers, reset time included, on these too.
+    func testPermissionForbiddenStaysHTTP403() async throws {
+        let headers = [
+            "X-RateLimit-Remaining": "42",
+            "X-RateLimit-Reset": String(Int(Date().addingTimeInterval(1800).timeIntervalSince1970)),
+        ]
         MockURLProtocol.handler = { request in
             let url = try XCTUnwrap(request.url)
             let response = try XCTUnwrap(
-                HTTPURLResponse(
-                    url: url,
-                    statusCode: 403,
-                    httpVersion: nil,
-                    headerFields: ["X-RateLimit-Remaining": "42"]
-                )
+                HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: headers)
             )
-            return (response, Data())
+            return (response, Data(#"{"message":"Resource not accessible by personal access token"}"#.utf8))
         }
 
         let client = try makeClient()
@@ -547,9 +546,9 @@ final class GitHubClientTests: XCTestCase {
         }
     }
 
-    /// A secondary-limit 403 that carries only `X-RateLimit-Reset` (no `Remaining: 0`, no
-    /// `Retry-After`) still maps to `.rateLimited`, with the reset read from that epoch header.
-    func testForbiddenWithResetHeaderMapsToRateLimited() async throws {
+    /// The reset header alone says nothing: GitHub sends it on every response. Without another
+    /// signal the 403 is a refusal, not a limit.
+    func testForbiddenWithOnlyResetHeaderStaysHTTP403() async throws {
         let reset = Date().addingTimeInterval(90)
         MockURLProtocol.handler = { request in
             let url = try XCTUnwrap(request.url)
@@ -563,10 +562,9 @@ final class GitHubClientTests: XCTestCase {
         let client = try makeClient()
         do {
             _ = try await client.searchIssues("is:open")
-            XCTFail("Expected rate-limit error")
-        } catch let GitHubClient.ClientError.rateLimited(until) {
-            let until = try XCTUnwrap(until)
-            XCTAssertEqual(until.timeIntervalSince1970, reset.timeIntervalSince1970, accuracy: 1)
+            XCTFail("Expected http error")
+        } catch let error as GitHubClient.ClientError {
+            XCTAssertEqual(error, .http(403))
         }
     }
 
@@ -626,7 +624,7 @@ final class GitHubClientTests: XCTestCase {
         }
 
         let client = try makeClient()
-        try await client.markAllNotificationsRead()
+        try await client.markAllNotificationsRead(lastReadAt: Date())
 
         XCTAssertEqual(box.path, "/notifications")
         XCTAssertEqual(box.method, "PUT")

@@ -1,4 +1,3 @@
-import AppKit
 import SwiftUI
 
 /// The Accounts settings pane: the connected GitHub identities up top (each removable on
@@ -138,7 +137,7 @@ struct AccountsPane: View {
     @ViewBuilder
     private var deviceFlowFields: some View {
         if let deviceCode {
-            deviceCodeCard(deviceCode)
+            DeviceCodeCard(code: deviceCode)
         }
         Button {
             lastAttempt = .deviceFlow
@@ -165,35 +164,6 @@ struct AccountsPane: View {
         }
         .buttonStyle(GBButtonStyle(variant: .primary, isLoading: status.isWorking && lastAttempt == .pat))
         .disabled(patToken.isEmpty || status.isWorking || hostFieldError != nil)
-    }
-
-    /// The device-flow user code as its own card: large, spaced monospace with a copy button,
-    /// so it's legible at a glance and easy to paste into the browser prompt.
-    private func deviceCodeCard(_ code: String) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-            Text("Enter this code in the browser")
-                .font(Theme.Typography.caption)
-                .foregroundStyle(.secondary)
-            HStack(spacing: Theme.Spacing.sm) {
-                Text(code)
-                    .font(Theme.Typography.deviceCode)
-                    .tracking(3)
-                    .textSelection(.enabled)
-                Spacer(minLength: 0)
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(code, forType: .string)
-                } label: {
-                    Image(systemName: "doc.on.doc")
-                }
-                .buttonStyle(GBButtonStyle(variant: .icon))
-                .gbTooltip("Copy code")
-                .accessibilityLabel("Copy device code")
-            }
-        }
-        .padding(Theme.Spacing.sm)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Surface.controlFill, in: RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous))
     }
 
     /// The technical knobs — OAuth client ID (device flow only) and Enterprise host — behind one
@@ -256,7 +226,7 @@ struct AccountsPane: View {
                     .foregroundStyle(Theme.Palette.closed)
                 Button("Try again") { retry() }
                     .buttonStyle(GBButtonStyle(variant: .secondary))
-                    .disabled(status.isWorking)
+                    .disabled(hostFieldError != nil)
             }
         case let .success(message):
             Label(message, systemImage: "checkmark.circle.fill")
@@ -307,10 +277,10 @@ struct AccountsPane: View {
         return typed.isEmpty ? defaultClientID : typed
     }
 
-    /// The host a newly-added account should use: the override field if filled and valid, else the
-    /// app default. `hostFieldError` gates submission, so an invalid override never reaches here.
-    private var resolvedAddURL: URL {
-        HostField.url(addHost) ?? store.apiBaseURL
+    /// The host a newly-added account should use: the override field if filled, else the app
+    /// default. nil for an invalid override, so no entry point (first try or retry) can submit one.
+    private var resolvedAddURL: URL? {
+        HostField.resolve(addHost, fallback: store.apiBaseURL)
     }
 
     /// An inline error when the Advanced host field isn't a usable https base URL (see `HostField`).
@@ -325,12 +295,13 @@ struct AccountsPane: View {
     }
 
     private func startDeviceFlow() async {
+        guard let apiBaseURL = resolvedAddURL else { return }
         status = .working("Requesting a device code…")
         deviceCode = nil
         do {
             try await store.addAccountViaDeviceFlow(
                 clientID: effectiveClientID,
-                apiBaseURL: resolvedAddURL,
+                apiBaseURL: apiBaseURL,
                 openURL: { openURL($0) },
                 onUserCode: { code in
                     deviceCode = code
@@ -355,11 +326,12 @@ struct AccountsPane: View {
     /// Validate + add a pasted PAT. `addAccount` calls `currentUser()`, so a bad/expired token
     /// fails here with a clear message instead of silently on the first background poll.
     private func addToken() async {
+        guard let apiBaseURL = resolvedAddURL else { return }
         status = .working("Validating token…")
         // Trim so a token copied with a trailing newline/spaces doesn't get rejected as invalid.
         let token = patToken.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            try await store.addAccount(token: token, kind: .personalAccessToken, apiBaseURL: resolvedAddURL)
+            try await store.addAccount(token: token, kind: .personalAccessToken, apiBaseURL: apiBaseURL)
             status = .success("Added \(store.accounts.last.map { "@\($0.login)" } ?? "").")
             resetInputs()
         } catch {
@@ -397,6 +369,13 @@ enum HostField {
               url.scheme?.lowercased() == "https", url.host != nil
         else { return nil }
         return url
+    }
+
+    /// The host to sign in against: `fallback` for a blank field, the typed URL when it's usable,
+    /// nil when it isn't. An invalid entry must never fall back — it was meant for another host,
+    /// and the token would go to the default one.
+    static func resolve(_ raw: String, fallback: URL) -> URL? {
+        error(raw) == nil ? url(raw) ?? fallback : nil
     }
 
     /// An inline error message when the field is non-blank but not a usable https base URL.
